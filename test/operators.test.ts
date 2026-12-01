@@ -234,19 +234,13 @@ test("IN handles empty lists, mixed NULL candidates, and retained input codecs",
           },
         ]);
         const plan = yield* compute.plan(query);
-        yield* Effect.scoped(
-          Effect.gen(function* () {
-            const prepared = yield* compute.prepare(plan);
-            assert.equal((yield* prepared.execute({ probe: 7 })).length, 3);
-            const error = yield* Effect.flip(
-              // @ts-expect-error Dynamic inputs still pass through the retained descriptor.
-              prepared.execute({ probe: "invalid" }),
-            );
-            assert.ok(
-              error instanceof Compute.ExecutionError &&
-                error.reason === "Input",
-            );
-          }),
+        assert.equal((yield* compute.execute(plan, { probe: 7 })).length, 3);
+        const error = yield* Effect.flip(
+          // @ts-expect-error Dynamic inputs still pass through the retained descriptor.
+          compute.execute(plan, { probe: "invalid" }),
+        );
+        assert.ok(
+          error instanceof Compute.ExecutionError && error.reason === "Input",
         );
         assert.deepEqual(
           yield* compute.run(encoded, { encoded: "4", operand: "2" }),
@@ -274,21 +268,16 @@ test("LIKE binds patterns without changing SQL text", async () => {
       Effect.gen(function* () {
         const { compute } = yield* setup;
         const plan = yield* compute.plan(query);
-        yield* Effect.scoped(
-          Effect.gen(function* () {
-            const prepared = yield* compute.prepare(plan);
-            assert.deepEqual(yield* prepared.execute({ pattern: "O'%" }), [
-              { name: "O'Reilly" },
-            ]);
-            assert.deepEqual(yield* prepared.execute({ pattern: "A_a" }), [
-              { name: "Ada" },
-              { name: "A_a" },
-            ]);
-            assert.deepEqual(
-              yield* prepared.execute({ pattern: "%' OR TRUE --" }),
-              [],
-            );
-          }),
+        assert.deepEqual(yield* compute.execute(plan, { pattern: "O'%" }), [
+          { name: "O'Reilly" },
+        ]);
+        assert.deepEqual(yield* compute.execute(plan, { pattern: "A_a" }), [
+          { name: "Ada" },
+          { name: "A_a" },
+        ]);
+        assert.deepEqual(
+          yield* compute.execute(plan, { pattern: "%' OR TRUE --" }),
+          [],
         );
         const nullable = Q.select(seed, () => ({
           value: Q.like(Q.literal(Scalar.nullable(Scalar.text), null), pattern),

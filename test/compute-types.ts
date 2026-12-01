@@ -134,8 +134,6 @@ function sharedOperations<T extends string, D extends Compute.Dialect, E>(
     const read = yield* compute.plan(values);
     // @ts-expect-error All engines require the query's named bigint parameter.
     compute.exactlyOne(read, {});
-    // @ts-expect-error Only the SQL-client adapters offer prepared handles.
-    compute.prepare(read);
     const row = yield* compute.exactlyOne(read, { id: 1n });
     const insert = yield* compute.plan(Q.insertInto(table, values));
     yield* compute.write(insert, { id: row.id });

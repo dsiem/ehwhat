@@ -4,7 +4,7 @@ import { Compute, Provider, Q, Scalar, postgresCapabilities } from "ehwhat";
 import { Effect } from "effect";
 import { makeDatabase } from "./database.js";
 
-test("a prepared sales summary composes filters, calculated measures, and a second aggregation", async () => {
+test("a sales summary composes filters, calculated measures, and a second aggregation", async () => {
   const Sales = Q.relation("Sales", {
     store: Scalar.text,
     units: Scalar.int4,
@@ -80,12 +80,12 @@ test("a prepared sales summary composes filters, calculated measures, and a seco
             mean: "1.5000000000000000",
           },
         ]);
-        const prepared = yield* compute.prepare(yield* compute.plan(summary));
-        assert.deepEqual(yield* prepared.execute(parameters), [
+        const plan = yield* compute.plan(summary);
+        assert.deepEqual(yield* compute.execute(plan, parameters), [
           { stores: 1n, totalWithFee: "18014398509481992.05" },
         ]);
         assert.deepEqual(
-          yield* prepared.execute({
+          yield* compute.execute(plan, {
             ...parameters,
             minimum: "18014398509481992",
           }),

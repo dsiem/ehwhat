@@ -78,7 +78,7 @@ test("DuckDB stream consumers can use their transaction and roll back its writes
   );
 });
 
-test("DuckDB runs the parameterized leaderboard through the compute layer, stream and prepared handle", async () => {
+test("DuckDB reuses a leaderboard plan across inputs and streams through the compute layer", async () => {
   const layer = Compute.layer(Reports, config).pipe(
     Layer.provide(Layer.effect(SqlClient.SqlClient, makeClient())),
   );
@@ -95,37 +95,23 @@ test("DuckDB runs the parameterized leaderboard through the compute layer, strea
     ],
   );
   await Effect.runPromise(
-    Effect.scoped(
-      Effect.gen(function* () {
-        const compute = yield* Reports;
-        const plan = yield* compute.plan(report);
-        assert.equal(plan.explanation.dialect, "duckdb");
-        assert.ok(!plan.sql.includes(tenant));
-        const input = { tenantId: tenant, limit: 1 };
-        const expected = [{ userId: 8, name: "Ravi", orderCount: 2n }];
-        assert.deepEqual(yield* compute.execute(plan, input), expected);
-        assert.deepEqual(
-          yield* Stream.runCollect(compute.stream(plan, input)),
-          expected,
-        );
-        const handle = yield* Effect.scoped(
-          Effect.gen(function* () {
-            const prepared = yield* compute.prepare(plan);
-            assert.deepEqual(yield* prepared.execute(input), expected);
-            assert.deepEqual(
-              yield* prepared.execute({ tenantId: "east", limit: 2 }),
-              [{ userId: 2, name: "Mei", orderCount: 1n }],
-            );
-            return prepared;
-          }),
-        );
-        const closed = yield* Effect.flip(handle.execute(input));
-        assert.ok(
-          closed instanceof Compute.ExecutionError &&
-            closed.reason === "Closed",
-        );
-      }),
-    ).pipe(Effect.provide(layer)),
+    Effect.gen(function* () {
+      const compute = yield* Reports;
+      const plan = yield* compute.plan(report);
+      assert.equal(plan.explanation.dialect, "duckdb");
+      assert.ok(!plan.sql.includes(tenant));
+      const input = { tenantId: tenant, limit: 1 };
+      const expected = [{ userId: 8, name: "Ravi", orderCount: 2n }];
+      assert.deepEqual(yield* compute.execute(plan, input), expected);
+      assert.deepEqual(
+        yield* Stream.runCollect(compute.stream(plan, input)),
+        expected,
+      );
+      assert.deepEqual(
+        yield* compute.execute(plan, { tenantId: "east", limit: 2 }),
+        [{ userId: 2, name: "Mei", orderCount: 1n }],
+      );
+    }).pipe(Effect.provide(layer)),
   );
 });
 

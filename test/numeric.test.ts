@@ -77,8 +77,6 @@ test("numeric round-trips exact decimal strings, scale, null and PostgreSQL spec
           yield* Stream.runCollect(compute.stream(plan, {})),
           expected,
         );
-        const prepared = yield* compute.prepare(plan);
-        assert.deepEqual(yield* prepared.execute({}), expected);
       }),
     ),
   );
@@ -107,8 +105,7 @@ test("numeric sorting, equality and grouping use PostgreSQL numeric storage", as
         assert.deepEqual(yield* compute.execute(plan, { n: "02e0" }), [
           { n: "2.00", count: 2n },
         ]);
-        const prepared = yield* compute.prepare(plan);
-        assert.deepEqual(yield* prepared.execute({ n: "2.0000" }), [
+        assert.deepEqual(yield* compute.execute(plan, { n: "2.0000" }), [
           { n: "2.00", count: 2n },
         ]);
       }),
@@ -168,14 +165,6 @@ test("numeric custom codecs encode, decode and validate their wire strings", asy
         assert.deepEqual(yield* compute.exactlyOne(plan, { amount: value }), {
           n: value,
         });
-        yield* Effect.scoped(
-          Effect.gen(function* () {
-            const prepared = yield* compute.prepare(plan);
-            assert.deepEqual(yield* prepared.execute({ amount: value }), [
-              { n: value },
-            ]);
-          }),
-        );
         for (const decimal of ["", ".", "1e", "0x10", "1; SELECT 1", "-NaN"]) {
           const failure = yield* Effect.flip(
             compute.execute(plan, { amount: { decimal } }),
@@ -270,8 +259,6 @@ test("physical numeric columns, aggregate outputs and insert returning remain ex
           },
         ];
         assert.deepEqual(yield* compute.execute(plan, {}), expected);
-        const prepared = yield* compute.prepare(plan);
-        assert.deepEqual(yield* prepared.execute({}), expected);
       }),
     ),
   );

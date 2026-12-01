@@ -180,7 +180,7 @@ Ravi ranks first with `2n` orders. Mei has `1n` because the provider filtered ou
 
 `Provider.merge` combines independent bindings. When a policy itself reads logical relations, use `Provider.provide(policy, records)` to supply those dependencies inside the policy. The resulting provider can supply the same policies to several queries. The packaged example uses this pattern to reuse the tenant policy with a table-backed application. [Leaderboard source](leaderboard.ts)
 
-## 5. Inspect, reuse, stream, and prepare one plan
+## 5. Reuse a read plan and stream its rows
 
 `compute.run` plans the query each time the Effect runs. Here, use `compute.plan` to inspect the SQL once and run the resulting plan with several inputs.
 
@@ -201,17 +201,11 @@ const recipe = Effect.gen(function* () {
   );
   const first = yield* compute.execute(plan, { limit: 1 });
   const streamed = yield* Stream.runCollect(compute.stream(plan, { limit: 2 }));
-  const prepared = yield* Effect.scoped(
-    Effect.gen(function* () {
-      const handle = yield* compute.prepare(plan);
-      return yield* handle.execute({ limit: 2 });
-    }),
-  );
-  return { parameters, first, streamed, prepared };
+  return { parameters, first, streamed };
 });
 ```
 
-The parameter list is `["limit"]`. `first` contains ID `1`. The streamed and prepared results both contain IDs `1` and `2` in order. To process rows as they arrive, replace `Stream.runCollect` with `Stream.runForEach`. Use the same compute instance that created the plan. A prepared handle reserves a session until scope exit, so use it inside that scope and outside an active transaction on the same client. [Plans and resources](../README.md#plans-and-resources)
+The parameter list is `["limit"]`. `first` contains ID `1`. The stream returns IDs `1` and `2` in order. To process rows as they arrive, replace `Stream.runCollect` with `Stream.runForEach`. Use the same compute instance that created the plan. [Plans and resources](../README.md#plans-and-resources)
 
 ## 6. Insert rows with and without a result
 

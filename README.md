@@ -39,7 +39,7 @@ The example prints `[ { name: 'Mei' } ]`. [Quickstart source](test/quickstart.ts
 
 `compute.run` plans the query each time the Effect runs. To inspect the SQL or reuse a plan across inputs, call `compute.plan` and `compute.execute` separately. [Plans and resources](#plans-and-resources)
 
-Build up from a parameterized read to providers, joins, prepared reads, and writes in the [step-by-step walkthrough](examples/walkthrough.md).
+Build up from a parameterized read to providers, joins, reusable plans, and writes in the [step-by-step walkthrough](examples/walkthrough.md).
 
 ## Try the interactive playground
 
@@ -261,7 +261,7 @@ const rows = await Effect.runPromise(
 
 For a PySpark session, pass the statement and parameters to `spark.sql(statement, args=parameters)`. Return each result row as a dictionary. [Live integration test](test/spark-live.test.ts) · [SparkSession.sql](https://spark.apache.org/docs/4.0.2/api/python/reference/pyspark.sql/api/pyspark.sql.SparkSession.sql.html)
 
-`plan`, `planDynamic`, `run`, `execute`, and `exactlyOne` work with Spark reads. A read-write target also supports `write` for `INSERT INTO … SELECT`. PostgreSQL and DuckDB also support returning inserts, scoped prepared handles, and streaming. Spark uses its native decimal arithmetic. Numeric parameters and fixture values must fit `DECIMAL(38,18)` exactly. Bigints decode to JavaScript `bigint` and decimals decode to strings.
+`plan`, `planDynamic`, `run`, `execute`, and `exactlyOne` work with Spark reads. A read-write target also supports `write` for `INSERT INTO … SELECT`. PostgreSQL and DuckDB also support returning inserts and streaming. Spark uses its native decimal arithmetic. Numeric parameters and fixture values must fit `DECIMAL(38,18)` exactly. Bigints decode to JavaScript `bigint` and decimals decode to strings.
 
 For physical sources, the domain’s `database` names the Spark catalog. For example, `Q.source("sales", ["default", "orders"], fields)` reads `spark_catalog.default.orders` with the configuration above. Planning checks column types, nullability, and binary text collation against Spark catalog metadata. Use nullable descriptors for columns the catalog reports as nullable. Spark can verify declared keys on fixtures. Physical key declarations fail planning because the catalog cannot establish enforced uniqueness.
 
@@ -371,7 +371,6 @@ When a query uses the same repeatable fixture-backed relation more than once in 
 | `compute.exactlyOne(plan, input)`             | Requires one result row. A returning insert rolls back if the count or decoder fails. PostgreSQL uses a savepoint inside an existing transaction. |
 | `compute.write(plan, input)`                  | Executes an insert without `RETURNING` and returns void. Row consumption methods reject this kind of plan before execution.                       |
 | `compute.stream(plan, input)`                 | Streams a read under the driver's resource scope.                                                                                                 |
-| `compute.prepare(plan)`                       | Reserves a session for a scoped read handle. Calls on the handle are serialized. Scope exit deallocates the statement and releases the session.   |
 | `Q.insertInto(target, input, returning?)`     | Constructs an insert over a read. Use `Q.provide` on the finished statement to supply logical relations.                                          |
 | `compute.plan(query, { singleDomain: true })` | Restricts the statement to one configured source-domain label. Inserts always apply this policy.                                                  |
 
@@ -394,7 +393,7 @@ function readScores<T extends string, D extends Compute.Dialect, E>(
 }
 ```
 
-A prepared handle belongs to its reserved session. Preparing or using one inside the same client's active transaction fails with `SessionConflict`. Execute a read plan directly to use the transaction's connection. Using a handle after scope exit fails with `Closed`. DuckDB binds parameters directly on the native prepared statement. For PostgreSQL prepared calls, the runtime binds values to a quoting query on the reserved session before issuing PostgreSQL's `EXECUTE` command.
+A read plan holds no connection between executions. Reuse it with the compute instance that created it. On PostgreSQL and DuckDB, executing the plan inside the same SQL client's `withTransaction` reads through that transaction's connection.
 
 An insert takes one or more fields from the target declaration. Each input field must match the target column's storage representation and satisfy its nullability. The database applies its defaults and constraints to omitted columns. On PostgreSQL and DuckDB, the returning projection can read the inserted values.
 
@@ -410,6 +409,6 @@ The shared planner resolves bindings and derives keys, ordering, and cardinality
 
 The planner uses an explicit stack for nested queries, scalar expressions, and key checks. Each operation recorded in a plan explanation includes its full path. In a long chain of joins, the combined size of those paths grows quadratically with depth.
 
-The plan carries the statement kind and the owning compute instance. A PostgreSQL or DuckDB write with a result contract validates it inside the same transaction. A prepared handle owns a separate session for its lifetime, so the public API restricts it to reads outside the client's transactions. A PostgreSQL or DuckDB compute serves one database. A Spark compute addresses the catalogs configured for its source domains.
+The plan carries the statement kind and the owning compute instance. A PostgreSQL or DuckDB write with a result contract validates it inside the same transaction. A PostgreSQL or DuckDB compute serves one database. A Spark compute addresses the catalogs configured for its source domains.
 
 From the project root, run `pnpm test` and `pnpm typecheck`. The default suite runs embedded PostgreSQL and DuckDB locally.

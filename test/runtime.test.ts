@@ -1,18 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  Deferred,
-  Effect,
-  Exit,
-  Fiber,
-  Schema,
-  SchemaTransformation,
-  Scope,
-  Stream,
-} from "effect";
-import { PgClient } from "@effect/sql-pg";
-import * as Reactivity from "effect/reactivity/Reactivity";
-import * as SqlClient from "effect/sql/SqlClient";
+import { Effect, Schema, Stream } from "effect";
 import * as Compute from "../src/compute.js";
 import * as Q from "../src/query.js";
 import * as Scalar from "../src/scalar.js";
@@ -22,7 +10,7 @@ import { makeDatabase } from "./database.js";
 const run = <A, E>(effect: Effect.Effect<A, E>) => Effect.runPromise(effect);
 
 const setup = Effect.gen(function* () {
-  const { sql, db } = yield* makeDatabase;
+  const { sql } = yield* makeDatabase;
   const [current] = yield* sql.unsafe<{ name: string }>(
     "SELECT current_database() AS name",
   );
@@ -32,14 +20,14 @@ const setup = Effect.gen(function* () {
     target: {
       id: "test",
       access: "read-only" as const,
-      domains: [],
+      domains: [{ domain: "main", database: current.name }],
       capabilities: postgresCapabilities,
     },
   };
-  return { sql, db, config, compute: Compute.make(sql, config) };
+  return { sql, config, compute: Compute.make(sql, config) };
 });
 
-test("prepared queries retain parameters in discarded projections and sort keys", async () => {
+test("queries retain parameters in discarded projections and sort keys", async () => {
   const rows = Q.values({ id: Scalar.int4 }, [{ id: 2 }, { id: 1 }]);
   const labeled = Q.select(rows, (row) => ({
     id: row.id,
@@ -55,9 +43,8 @@ test("prepared queries retain parameters in discarded projections and sort keys"
       Effect.gen(function* () {
         const { compute } = yield* setup;
         const plan = yield* compute.plan(query);
-        const handle = yield* compute.prepare(plan);
         assert.deepEqual(
-          yield* handle.execute({ label: "unused", flaggedId: 2 }),
+          yield* compute.execute(plan, { label: "unused", flaggedId: 2 }),
           [{ id: 1 }, { id: 2 }],
         );
       }),
@@ -65,42 +52,36 @@ test("prepared queries retain parameters in discarded projections and sort keys"
   );
 });
 
-test("prepared resources execute safely and fail after scope closure", async () => {
+test("a read plan uses the single connection before, during and after a rolled-back transaction", async () => {
   await run(
     Effect.scoped(
       Effect.gen(function* () {
-        const { compute } = yield* setup;
-        const name = Q.param("name", Scalar.text);
-        const query = Q.where(
-          Q.values({ name: Scalar.text }, [
-            { name: "O'Reilly \\books" },
-            { name: "other" },
-          ]),
-          (r) => Q.eq(r.name, name),
+        const { sql, compute } = yield* setup;
+        yield* sql.unsafe("CREATE TABLE names (name text NOT NULL)");
+        const committed = "O'Reilly \\books";
+        yield* sql.unsafe("INSERT INTO names VALUES ($1)", [committed]);
+        const table = Q.source("main", ["public", "names"], {
+          name: Scalar.text,
+        });
+        const plan = yield* compute.plan(
+          Q.where(Q.table(table), (row) =>
+            Q.eq(row.name, Q.param("name", Scalar.text)),
+          ),
         );
-        const plan = yield* compute.plan(query);
-        const prepared = yield* Effect.scoped(
+        const read = (name: string) => compute.execute(plan, { name });
+        assert.deepEqual(yield* read(committed), [{ name: committed }]);
+
+        const transaction = sql.withTransaction(
           Effect.gen(function* () {
-            const handle = yield* compute.prepare(plan);
-            assert.deepEqual(
-              yield* handle.execute({ name: "O'Reilly \\books" }),
-              [{ name: "O'Reilly \\books" }],
-            );
-            assert.deepEqual(yield* handle.execute({ name: "other" }), [
-              { name: "other" },
-            ]);
-            return handle;
+            yield* sql.unsafe("INSERT INTO names VALUES ('pending')");
+            assert.deepEqual(yield* read("pending"), [{ name: "pending" }]);
+            return yield* Effect.fail("rollback requested");
           }),
         );
-        const closed = yield* Effect.result(
-          prepared.execute({ name: "other" }),
-        );
-        assert.equal(closed._tag, "Failure");
-        if (closed._tag === "Failure") {
-          assert.ok(closed.failure instanceof Compute.ExecutionError);
-          assert.equal(closed.failure.reason, "Closed");
-        }
-      }),
+        assert.equal(yield* Effect.flip(transaction), "rollback requested");
+        assert.deepEqual(yield* read("pending"), []);
+        assert.deepEqual(yield* read(committed), [{ name: committed }]);
+      }).pipe(Effect.timeout("10 seconds")),
     ),
   );
 });
@@ -152,7 +133,7 @@ test("run plans and executes one-off reads with or without parameters", async ()
   );
 });
 
-test("interruption deallocates the prepared statement and releases its connection", async () => {
+test("ending a stream early closes its cursor and releases the connection", async () => {
   await run(
     Effect.scoped(
       Effect.gen(function* () {
@@ -160,23 +141,6 @@ test("interruption deallocates the prepared statement and releases its connectio
         const plan = yield* compute.plan(
           Q.values({ n: Scalar.int4 }, [{ n: 1 }]),
         );
-        const ready = yield* Deferred.make<void>();
-        const fiber = yield* Effect.forkChild(
-          Effect.scoped(
-            Effect.gen(function* () {
-              yield* compute.prepare(plan);
-              yield* Deferred.succeed(ready, undefined);
-              return yield* Effect.never;
-            }),
-          ),
-        );
-        yield* Deferred.await(ready);
-        yield* Fiber.interrupt(fiber);
-        const rows = yield* sql.unsafe<{ count: number }>(
-          "SELECT count(*)::int4 AS count FROM pg_prepared_statements WHERE name LIKE 'effect_query_%'",
-        );
-        assert.equal(rows[0]?.count, 0);
-        assert.deepEqual(yield* compute.execute(plan, {}), [{ n: 1 }]);
         assert.deepEqual(
           Array.from(
             yield* Stream.runCollect(
@@ -194,7 +158,7 @@ test("interruption deallocates the prepared statement and releases its connectio
   );
 });
 
-test("prepared execution handles many parameters and validates fixture keys", async () => {
+test("execution handles many parameters and validates fixture keys", async () => {
   await run(
     Effect.scoped(
       Effect.gen(function* () {
@@ -203,13 +167,7 @@ test("prepared execution handles many parameters and validates fixture keys", as
         const plan = yield* compute.plan(
           Q.values({ n: Scalar.int4 }, rows, [["n"]]),
         );
-        const result = yield* Effect.scoped(
-          Effect.gen(function* () {
-            const handle = yield* compute.prepare(plan);
-            return yield* handle.execute({});
-          }),
-        );
-        assert.deepEqual(result, rows);
+        assert.deepEqual(yield* compute.execute(plan, {}), rows);
         const duplicate = yield* compute.plan(
           Q.values({ n: Scalar.int4 }, [{ n: 1 }, { n: 1 }], [["n"]]),
         );
@@ -253,16 +211,9 @@ test("invalid database values fail decoding", async () => {
   await run(
     Effect.scoped(
       Effect.gen(function* () {
-        const { sql, config } = yield* setup;
+        const { sql, compute } = yield* setup;
         yield* sql.unsafe("CREATE TABLE names (name text NOT NULL)");
         yield* sql.unsafe("INSERT INTO names VALUES ('unexpected')");
-        const compute = Compute.make(sql, {
-          ...config,
-          target: {
-            ...config.target,
-            domains: [{ domain: "main", database: config.database }],
-          },
-        });
         const source = Q.source("main", ["public", "names"], {
           name: Scalar.make("text", Schema.Literal("expected")),
         });
@@ -306,173 +257,24 @@ test("text encoding rejects NUL and malformed UTF-16", async () => {
   );
 });
 
-test("prepared cleanup failure is surfaced", async () => {
+test("executing a stale plan surfaces the SQL error and releases its connection", async () => {
   await run(
     Effect.scoped(
       Effect.gen(function* () {
-        const { db, compute } = yield* setup;
-        const plan = yield* compute.plan(
-          Q.values({ n: Scalar.int4 }, [{ n: 1 }]),
-        );
-        const exit = yield* Effect.exit(
-          Effect.scoped(
-            Effect.gen(function* () {
-              yield* compute.prepare(plan);
-              const rows = yield* Effect.promise(() =>
-                db.query<{ name: string }>(
-                  "SELECT name FROM pg_prepared_statements WHERE name LIKE 'effect_query_%'",
-                ),
-              );
-              const name = rows.rows[0]?.name;
-              assert.ok(name && /^effect_query_\d+$/.test(name));
-              yield* Effect.promise(() => db.query(`DEALLOCATE ${name}`));
-            }),
-          ),
-        );
-        assert.ok(Exit.isFailure(exit));
-      }),
-    ),
-  );
-});
-
-test("failed preparation releases the reserved connection before its caller scope exits", async () => {
-  await run(
-    Effect.scoped(
-      Effect.gen(function* () {
-        const { sql, config } = yield* setup;
+        const { sql, compute } = yield* setup;
         yield* sql.unsafe("CREATE TABLE removed (id int4 NOT NULL)");
-        const compute = Compute.make(sql, {
-          ...config,
-          target: {
-            ...config.target,
-            domains: [{ domain: "main", database: config.database }],
-          },
-        });
         const stale = yield* compute.plan(
           Q.table(Q.source("main", ["public", "removed"], { id: Scalar.int4 })),
         );
         yield* sql.unsafe("DROP TABLE removed");
         assert.equal(
-          (yield* Effect.flip(compute.prepare(stale)))._tag,
+          (yield* Effect.flip(compute.execute(stale, {})))._tag,
           "SqlError",
         );
         const rows = yield* sql
           .unsafe("SELECT 1 AS n")
           .pipe(Effect.timeout("1 second"));
         assert.deepEqual(rows, [{ n: 1 }]);
-      }),
-    ),
-  );
-});
-
-test("closing a parallel scope waits for active prepared use and interruption releases it", async () => {
-  await run(
-    Effect.scoped(
-      Effect.gen(function* () {
-        const { compute, db } = yield* setup;
-        const decoding = yield* Deferred.make<void>();
-        const column = Scalar.make(
-          "text",
-          Schema.String.pipe(
-            Schema.decodeTo(
-              Schema.String,
-              SchemaTransformation.transformEffect({
-                decode: () =>
-                  Deferred.succeed(decoding, undefined).pipe(
-                    Effect.andThen(Effect.never),
-                  ),
-                encode: (input: string) => Effect.succeed(input),
-              }),
-            ),
-          ),
-        );
-        const plan = yield* compute.plan(
-          Q.values({ word: column }, [{ word: "one" }]),
-        );
-        const caller = yield* Scope.fork(yield* Effect.scope, "parallel");
-        const closing = yield* Deferred.make<void>();
-        yield* Scope.addFinalizer(caller, Deferred.succeed(closing, undefined));
-        const prepared = yield* Scope.provide(compute.prepare(plan), caller);
-        const active = yield* Effect.forkChild(prepared.execute({}));
-        yield* Deferred.await(decoding);
-        const finalizer = yield* Effect.forkChild(
-          Scope.close(caller, Exit.void),
-        );
-        yield* Deferred.await(closing);
-        const handles = () =>
-          Effect.promise(() =>
-            db.query(
-              "SELECT name FROM pg_prepared_statements WHERE name LIKE 'effect_query_%'",
-            ),
-          );
-        assert.equal((yield* handles()).rows.length, 1);
-        yield* Fiber.interrupt(active);
-        yield* Fiber.join(finalizer);
-        assert.equal((yield* handles()).rows.length, 0);
-        const error = yield* Effect.flip(prepared.execute({}));
-        assert.ok(
-          error instanceof Compute.ExecutionError && error.reason === "Closed",
-        );
-      }),
-    ),
-  );
-});
-
-test("preparing inside a transaction fails before acquiring a second lease", async () => {
-  await run(
-    Effect.scoped(
-      Effect.gen(function* () {
-        const { sql, compute } = yield* setup;
-        const plan = yield* compute.plan(
-          Q.values({ id: Scalar.int4 }, [{ id: 1 }]),
-        );
-        yield* sql.withTransaction(
-          Effect.gen(function* () {
-            assert.deepEqual(yield* compute.exactlyOne(plan, {}), { id: 1 });
-            const failure = yield* Effect.flip(compute.prepare(plan)).pipe(
-              Effect.timeout("2 seconds"),
-            );
-            assert.ok(
-              failure instanceof Compute.ExecutionError &&
-                failure.reason === "SessionConflict",
-            );
-          }),
-        );
-      }),
-    ),
-  );
-});
-
-test("a prepared handle rejects use inside another session's transaction", async () => {
-  await run(
-    Effect.scoped(
-      Effect.gen(function* () {
-        const first = yield* setup;
-        const second = yield* makeDatabase;
-        const clients = [first.sql, second.sql] as const;
-        let next = 0;
-        const sql = yield* SqlClient.make({
-          driver: "pg",
-          compiler: PgClient.makeCompiler(),
-          spanAttributes: [],
-          acquirer: Effect.suspend(() => {
-            const client = clients[next++ % 2 === 0 ? 0 : 1];
-            return client.reserve;
-          }),
-        }).pipe(Effect.provide(Reactivity.layer));
-        const compute = Compute.make(sql, first.config);
-        const plan = yield* compute.plan(
-          Q.values({ id: Scalar.int4 }, [{ id: 42 }]),
-        );
-        const handle = yield* compute.prepare(plan);
-        const failure = yield* sql
-          .withTransaction(Effect.flip(handle.execute({})))
-          .pipe(Effect.timeout("2 seconds"));
-        assert.ok(
-          failure instanceof Compute.ExecutionError &&
-            failure.reason === "SessionConflict",
-        );
-        assert.deepEqual(yield* handle.execute({}), [{ id: 42 }]);
       }),
     ),
   );
@@ -575,14 +377,6 @@ test("writes check their result contract before commit and roll back failed nest
         assert.ok(
           streamFailure instanceof Compute.ExecutionError &&
             streamFailure.reason === "Operation",
-        );
-        const prepareFailure = yield* Effect.flip(
-          // @ts-expect-error Prepared handles accept reads.
-          writer.prepare<typeof input>(returned),
-        );
-        assert.ok(
-          prepareFailure instanceof Compute.ExecutionError &&
-            prepareFailure.reason === "Operation",
         );
         const assertFailed = Effect.flip(writer.exactlyOne(returned, {}));
         const mismatch = yield* assertFailed;

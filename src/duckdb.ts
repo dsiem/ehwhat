@@ -12,7 +12,6 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type { Connection } from "effect/sql/SqlConnection";
 import { SqlError, UnknownError } from "effect/sql/SqlError";
 import * as Statement from "effect/sql/Statement";
-import { duckDBPreparers } from "./duckdb-connection.js";
 
 function sqlError(cause: unknown, operation: string) {
   return new SqlError({
@@ -111,7 +110,7 @@ function adapt(
     call("execute", () =>
       materialize(run(text, params), (result) => result.getRows()),
     );
-  const connection: Connection = {
+  return {
     execute,
     executeUnprepared: execute,
     executeValues,
@@ -150,27 +149,6 @@ function adapt(
         }),
       ),
   };
-
-  duckDBPreparers.set(connection, (text) =>
-    Effect.gen(function* () {
-      const statement = yield* Effect.acquireRelease(
-        call(
-          "prepare",
-          () => native.prepare(text),
-          (statement) => statement.destroySync(),
-        ),
-        (statement) => Effect.sync(() => statement.destroySync()),
-        { interruptible: true },
-      );
-      return (params) =>
-        call("execute", () => {
-          statement.clearBindings();
-          statement.bind(params.map(parameter));
-          return materialize(statement.run(), readObjects);
-        });
-    }),
-  );
-  return connection;
 }
 
 // Effect's SQL interpolation API has no DuckDB dialect. Its PostgreSQL

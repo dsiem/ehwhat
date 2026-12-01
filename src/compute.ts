@@ -1,21 +1,9 @@
-import {
-  type Context,
-  Effect,
-  Exit,
-  Scope,
-  Layer,
-  Option,
-  Semaphore,
-  Stream,
-} from "effect";
+import { type Context, Effect, Layer, Option, Stream } from "effect";
 import { SqlClient } from "effect/sql";
-import type { Connection } from "effect/sql/SqlConnection";
 import type { SqlError } from "effect/sql/SqlError";
-import type { CompiledQuery, DuckDBTarget, PostgresTarget } from "./planner.js";
+import type { DuckDBTarget, PostgresTarget } from "./planner.js";
 import type { Dialect } from "./planner-contracts.js";
 import { validateCatalog } from "./sql-client-catalog.js";
-import { prepareDuckDB } from "./duckdb-connection.js";
-import { sqlTypeName } from "./sql-dialect.js";
 import type {
   Input,
   Query,
@@ -46,11 +34,7 @@ export type Plan<
   Target extends string = string,
   D extends ClientDialect = "postgres",
 > = TargetPlan<Q, Target, { readonly database: string; readonly dialect: D }>;
-export interface Prepared<Q extends Query> {
-  readonly execute: (
-    input: NoInfer<Input<Q>>,
-  ) => Effect.Effect<ReadonlyArray<Row<Q>>, ComputeError, Services<Q>>;
-}
+
 /** Shared operations for programs that plan and execute on the same compute. */
 export type QueryOperations<
   Target extends string,
@@ -77,77 +61,6 @@ export interface Compute<
     plan: Plan<Q, Target, D>,
     input: NoInfer<Input<Q>>,
   ) => Stream.Stream<Row<Q>, ComputeError, Services<Q>>;
-  readonly prepare: <Q extends Query>(
-    plan: Plan<Q, Target, D>,
-  ) => Effect.Effect<Prepared<Q>, ComputeError, Scope.Scope>;
-}
-let preparedId = 0;
-
-// Keep close, DEALLOCATE and connection release ordered even in a parallel parent scope.
-function acquirePrepared<A, E>(acquire: Effect.Effect<A, E, Scope.Scope>) {
-  return Effect.uninterruptibleMask((restore) =>
-    Effect.gen(function* () {
-      const session = yield* Scope.make("sequential");
-      const handle = yield* restore(Scope.provide(acquire, session)).pipe(
-        Effect.onError((cause) => Scope.close(session, Exit.failCause(cause))),
-      );
-      yield* Effect.addFinalizer((exit) => Scope.close(session, exit));
-      return handle;
-    }),
-  );
-}
-
-function preparePostgres(
-  connection: Connection,
-  compiled: Pick<CompiledQuery, "sql" | "arguments">,
-) {
-  return Effect.gen(function* () {
-    const name = `effect_query_${++preparedId}`;
-    yield* Effect.acquireRelease(
-      connection.executeUnprepared(
-        `PREPARE ${name} AS ${compiled.sql}`,
-        [],
-        undefined,
-      ),
-      () =>
-        connection
-          .executeUnprepared(`DEALLOCATE ${name}`, [], undefined)
-          .pipe(Effect.orDie),
-    );
-    const types = compiled.arguments.map((arg) =>
-      sqlTypeName("postgres", arg.column.sqlType),
-    );
-    const argumentsSql = types
-      .map((type, i) => `pg_catalog.quote_nullable($${i + 1}::${type})`)
-      .join(", ");
-    const formatSql = `SELECT pg_catalog.format('EXECUTE ${name}(%s)', pg_catalog.array_to_string(ARRAY[${argumentsSql}], ', ')) AS statement`;
-    return (args: readonly unknown[]) =>
-      Effect.gen(function* () {
-        let statement = `EXECUTE ${name}`;
-        if (args.length > 0) {
-          const formatted = yield* connection.execute(
-            formatSql,
-            args,
-            undefined,
-          );
-          const row = formatted[0];
-          if (
-            typeof row !== "object" ||
-            row === null ||
-            typeof row.statement !== "string"
-          )
-            return yield* Effect.fail(
-              invalid(
-                "PostgreSQL could not format prepared arguments",
-                undefined,
-                "Protocol",
-              ),
-            );
-          statement = row.statement;
-        }
-        return yield* connection.executeUnprepared(statement, [], undefined);
-      });
-  });
 }
 
 export interface ComputeConfig<
@@ -189,9 +102,14 @@ export function make<
         .unsafe(program.sql, args)
         .pipe(Effect.flatMap((rows) => consumeRows(rows, program.decode)));
       if (plan.kind !== "returning") return yield* result;
-      if (dialect === "duckdb") {
-        yield* outsideTransaction(
+      if (
+        dialect === "duckdb" &&
+        Option.isSome(yield* Effect.serviceOption(sql.transactionService))
+      ) {
+        return yield* invalid(
           "DuckDB returning inserts require their own transaction",
+          undefined,
+          "SessionConflict",
         );
       }
       return yield* sql.withTransaction(result);
@@ -203,17 +121,6 @@ export function make<
   ) =>
     consume(plan, input, (rows, decodeRow) => Effect.forEach(rows, decodeRow));
 
-  const outsideTransaction = (message: string) =>
-    Effect.flatMap(
-      Effect.serviceOption(sql.transactionService),
-      (transaction) =>
-        Option.isSome(transaction)
-          ? Effect.fail(invalid(message, undefined, "SessionConflict"))
-          : Effect.void,
-    );
-  const requireIndependentSession = outsideTransaction(
-    "Prepared handles require a session outside the caller's transaction",
-  );
   return {
     plan: planDynamic,
     planDynamic,
@@ -243,41 +150,6 @@ export function make<
             .stream.pipe(Stream.mapEffect(compiled.decode));
         }),
       ),
-    prepare: <Q extends Query>(plan: Plan<Q, Target, D>) =>
-      Effect.gen(function* () {
-        const compiled = yield* checked(plan, "read");
-        yield* requireIndependentSession;
-        const connection = yield* sql.reserve;
-        const executePrepared = yield* dialect === "duckdb"
-          ? prepareDuckDB(connection, compiled.sql)
-          : preparePostgres(connection, compiled);
-        const semaphore = yield* Semaphore.make(1);
-        let open = true;
-        yield* Effect.addFinalizer(() =>
-          semaphore.withPermit(
-            Effect.sync(() => {
-              open = false;
-            }),
-          ),
-        );
-        const execute = (input: Input<Q>) =>
-          Effect.gen(function* () {
-            if (!open)
-              return yield* Effect.fail(
-                invalid("Prepared statement is closed", undefined, "Closed"),
-              );
-            const args = yield* compiled.encode(input);
-            const rows = yield* executePrepared(args);
-            return yield* Effect.forEach(rows, compiled.decode);
-          });
-        return {
-          execute: (input: Input<Q>) =>
-            Effect.andThen(
-              requireIndependentSession,
-              semaphore.withPermit(execute(input)),
-            ),
-        };
-      }).pipe(acquirePrepared),
   };
 }
 

@@ -27,9 +27,7 @@ export class ExecutionError extends Data.TaggedError("ExecutionError")<{
   readonly reason:
     | "Input"
     | "Decode"
-    | "Closed"
     | "WrongTarget"
-    | "Protocol"
     | "Operation"
     | "SessionConflict";
   readonly message: string;
@@ -330,7 +328,6 @@ export function makePlans<
       );
     return Effect.succeed({
       sql: compiled.sql,
-      arguments: compiled.arguments,
       encode: (input: unknown) =>
         encode(compiled, input) as Effect.Effect<
           ReadonlyArray<SqlValue>,
