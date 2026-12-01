@@ -1,7 +1,7 @@
 import { Data } from "effect";
 import type { Expression, Fields, Keys, SqlType } from "./ir.js";
 
-export const postgresCapabilities = Object.freeze([
+const sharedCapabilities = [
   "values",
   "join",
   "outerJoin",
@@ -14,6 +14,11 @@ export const postgresCapabilities = Object.freeze([
   "order",
   "take",
   "insert",
+] as const;
+
+export const sparkCapabilities = Object.freeze(sharedCapabilities);
+export const postgresCapabilities = Object.freeze([
+  ...sharedCapabilities,
   "returning",
 ] as const);
 
@@ -23,15 +28,27 @@ export interface PlanOptions {
   readonly singleDomain?: boolean;
 }
 
-export interface PostgresTarget {
+interface TargetConfig {
   readonly id: string;
   readonly access: "read-only" | "read-write";
   readonly domains: readonly {
     readonly domain: string;
     readonly database: string;
   }[];
+}
+
+export interface PostgresTarget extends TargetConfig {
+  readonly dialect?: "postgres";
   readonly capabilities: readonly Capability[];
 }
+
+export interface SparkTarget extends TargetConfig {
+  readonly dialect: "spark";
+  readonly capabilities: readonly (typeof sparkCapabilities)[number][];
+}
+
+export type SqlTarget = PostgresTarget | SparkTarget;
+export type Dialect = NonNullable<SqlTarget["dialect"]>;
 
 export type PlanningFailure =
   | "UnresolvedRelation"
@@ -93,7 +110,7 @@ export interface DefinitionOrigin {
 
 export interface Explanation {
   readonly target: string;
-  readonly dialect: "postgres";
+  readonly dialect: Dialect;
   readonly operation: "read" | "insert";
   readonly singleDomain: boolean;
   readonly definitions: readonly DefinitionOrigin[];

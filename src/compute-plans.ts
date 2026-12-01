@@ -1,0 +1,303 @@
+import { Data, Effect, Schema } from "effect";
+import {
+  compile,
+  PlanningError,
+  type CompiledQuery,
+  type Explanation,
+  type PlanOptions,
+  type PostgresTarget,
+  type SourceAssumption,
+  type SparkTarget,
+} from "./planner.js";
+import type { Fields } from "./ir.js";
+import { sparkDecimal, numericKey, numericPattern } from "./numeric.js";
+import {
+  isStatement,
+  type Input,
+  type Query,
+  type Row,
+  type Services,
+  type Statement,
+} from "./query.js";
+
+export class ExecutionError extends Data.TaggedError("ExecutionError")<{
+  readonly reason:
+    | "Input"
+    | "Decode"
+    | "Closed"
+    | "WrongTarget"
+    | "Protocol"
+    | "Operation"
+    | "SessionConflict";
+  readonly message: string;
+  readonly cause?: unknown;
+}> {}
+export class CardinalityError extends Data.TaggedError("CardinalityError")<{
+  readonly actual: number;
+}> {}
+
+export type SqlValue = string | number | boolean | null;
+
+declare const planBrand: unique symbol;
+declare const targetBrand: unique symbol;
+export interface TargetPlan<
+  Q extends Statement,
+  Target extends string,
+  Info extends object,
+> {
+  readonly [planBrand]: Q;
+  readonly [targetBrand]: (target: Target) => Target;
+  readonly kind: Q["kind"];
+  readonly sql: string;
+  readonly explanation: Explanation &
+    Info & {
+      readonly access: PostgresTarget["access"];
+    };
+}
+export type ClosedStatement = Statement<Fields, never, never>;
+export type ClosedRead = Query<Fields, never, never>;
+export type RunInput<Q extends ClosedRead> = keyof Input<Q> extends never
+  ? [input?: Input<Q>]
+  : [input: Input<Q>];
+
+export const invalid = (
+  message: string,
+  cause?: unknown,
+  reason: ExecutionError["reason"] = "Input",
+) => new ExecutionError({ reason, message, cause });
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+
+const validSqlValue = (
+  type: string,
+  nullable: boolean,
+  value: unknown,
+): value is SqlValue => {
+  if (value === null) return nullable;
+  switch (type) {
+    case "text":
+      return (
+        typeof value === "string" &&
+        !value.includes("\0") &&
+        decoder.decode(encoder.encode(value)) === value
+      );
+    case "boolean":
+      return typeof value === "boolean";
+    case "int4":
+      return (
+        typeof value === "number" &&
+        Number.isInteger(value) &&
+        value >= -2147483648 &&
+        value <= 2147483647
+      );
+    case "int8": {
+      if (typeof value !== "string" || !/^-?\d+$/.test(value)) return false;
+      const n = BigInt(value);
+      return n >= -(2n ** 63n) && n <= 2n ** 63n - 1n;
+    }
+    case "numeric":
+      return typeof value === "string" && numericPattern.test(value);
+    default:
+      return false;
+  }
+};
+
+const encode = (compiled: CompiledQuery, input: unknown) =>
+  Effect.gen(function* () {
+    if (typeof input !== "object" || input === null)
+      return yield* Effect.fail(invalid("Parameters must be an object"));
+    const values = yield* Effect.forEach(compiled.arguments, (arg) => {
+      if (arg._tag === "Param" && !Object.hasOwn(input, arg.name))
+        return Effect.fail(invalid(`Missing parameter ${arg.name}`));
+      const value =
+        arg._tag === "Param" ? Reflect.get(input, arg.name) : arg.value;
+      return Schema.encodeUnknownEffect(arg.column.schema)(value).pipe(
+        Effect.mapError((cause) =>
+          invalid(
+            `Invalid ${arg._tag === "Param" ? `parameter ${arg.name}` : "literal"}`,
+            cause,
+          ),
+        ),
+        Effect.flatMap((encoded) => {
+          if (
+            !validSqlValue(arg.column.sqlType, arg.column.nullable, encoded)
+          ) {
+            return Effect.fail(
+              invalid("Encoded value is incompatible with its SQL type"),
+            );
+          }
+          if (
+            compiled.explanation.dialect === "spark" &&
+            arg.column.sqlType === "numeric" &&
+            typeof encoded === "string"
+          ) {
+            const decimal = sparkDecimal(encoded);
+            return decimal === undefined
+              ? Effect.fail(
+                  invalid("Value must fit Spark DECIMAL(38,18) exactly"),
+                )
+              : Effect.succeed(decimal);
+          }
+          if (
+            compiled.explanation.dialect === "spark" &&
+            arg.nonnegative &&
+            Number(encoded) > 2147483647
+          ) {
+            return Effect.fail(
+              invalid("Spark LIMIT must fit a signed 32-bit integer"),
+            );
+          }
+          if (arg.nonnegative && Number(encoded) < 0) {
+            return Effect.fail(invalid("LIMIT must be a non-negative integer"));
+          }
+          return Effect.succeed(encoded);
+        }),
+      );
+    });
+    for (const key of compiled.fixtureKeys) {
+      const seen = new Set<string>();
+      for (const indices of key.rows) {
+        const tuple = indices.map((index) => {
+          const value = values[index];
+          const type = compiled.arguments[index]?.column.sqlType;
+          if (typeof value !== "string") return value;
+          if (type === "int8") return BigInt(value).toString();
+          if (type === "numeric") return numericKey(value);
+          return value;
+        });
+        if (tuple.some((value) => value === undefined || value === null)) {
+          return yield* Effect.fail(
+            invalid("Fixture key contains null or missing value"),
+          );
+        }
+        const fingerprint = JSON.stringify(tuple);
+        if (seen.has(fingerprint))
+          return yield* Effect.fail(
+            invalid(`Duplicate fixture key: ${key.fields.join(", ")}`),
+          );
+        seen.add(fingerprint);
+      }
+    }
+    return values;
+  });
+
+const decode = (compiled: CompiledQuery, row: unknown) =>
+  Effect.gen(function* () {
+    if (typeof row !== "object" || row === null)
+      return yield* Effect.fail(
+        invalid("Driver returned a non-object row", undefined, "Decode"),
+      );
+    const entries: Array<readonly [string, unknown]> = [];
+    for (const [name, column] of Object.entries(compiled.fields)) {
+      const value: unknown = Reflect.get(row, name);
+      if (!Object.hasOwn(row, name))
+        return yield* Effect.fail(
+          invalid(`Missing result field ${name}`, undefined, "Decode"),
+        );
+      const decoded = yield* Schema.decodeUnknownEffect(column.schema)(
+        value,
+      ).pipe(
+        Effect.mapError((cause) =>
+          invalid(`Invalid result field ${name}`, cause, "Decode"),
+        ),
+      );
+      entries.push([name, decoded]);
+    }
+    return Object.fromEntries(entries);
+  });
+
+function freezeExplanation<T>(value: T): T {
+  if (typeof value === "object" && value !== null && !Object.isFrozen(value)) {
+    for (const child of Object.values(value)) freezeExplanation(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+export function makePlans<
+  const Target extends (PostgresTarget | SparkTarget) & {
+    readonly dialect: Explanation["dialect"];
+  },
+  const Metadata extends object,
+  E,
+>(
+  configured: Target,
+  metadata: Metadata,
+  validate: (sources: readonly SourceAssumption[]) => Effect.Effect<void, E>,
+) {
+  type Info = Metadata & { readonly dialect: Target["dialect"] };
+  const target = {
+    ...configured,
+    domains: configured.domains.map((domain) => ({ ...domain })),
+    capabilities: [...configured.capabilities],
+  };
+  const plans = new WeakMap<object, CompiledQuery>();
+  // The instance registry is heterogeneous. Its private plan key restores the
+  // row codec and service types checked when this specific plan was compiled.
+  const checked = <Q extends Statement>(
+    plan: TargetPlan<Q, Target["id"], Info>,
+    ...kinds: readonly Statement["kind"][]
+  ) => {
+    const compiled = plans.get(plan);
+    if (!compiled)
+      return Effect.fail(
+        invalid(
+          "Plan belongs to a different compute instance",
+          undefined,
+          "WrongTarget",
+        ),
+      );
+    if (!kinds.includes(plan.kind))
+      return Effect.fail(
+        invalid(
+          `Cannot use a ${plan.kind} plan for this operation`,
+          undefined,
+          "Operation",
+        ),
+      );
+    return Effect.succeed({
+      sql: compiled.sql,
+      arguments: compiled.arguments,
+      encode: (input: unknown) =>
+        encode(compiled, input) as Effect.Effect<
+          ReadonlyArray<SqlValue>,
+          ExecutionError,
+          Services<Q>
+        >,
+      decode: (row: unknown) =>
+        decode(compiled, row) as Effect.Effect<
+          Row<Q>,
+          ExecutionError,
+          Services<Q>
+        >,
+    });
+  };
+  const planDynamic = <Q extends Statement>(query: Q, options?: PlanOptions) =>
+    Effect.gen(function* () {
+      if (!isStatement(query))
+        return yield* Effect.fail(
+          new PlanningError({
+            reason: "InvalidExpression",
+            path: [],
+            message: "Query was not created by this package",
+          }),
+        );
+      const result = compile(query.node, target, options);
+      if (result._tag === "Failure") return yield* Effect.fail(result.failure);
+      const compiled = result.success;
+      yield* validate(compiled.sources);
+      const plan = Object.freeze({
+        kind: query.kind,
+        sql: compiled.sql,
+        explanation: freezeExplanation({
+          ...compiled.explanation,
+          ...metadata,
+          access: target.access,
+        }),
+      }) as TargetPlan<Q, Target["id"], Info>;
+      plans.set(plan, compiled);
+      return plan;
+    });
+  return { checked, planDynamic };
+}

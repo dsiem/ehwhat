@@ -19,3 +19,17 @@ export function numericKey(value: string): string {
   const power = BigInt(exponent) - BigInt(scale) + BigInt(trailing);
   return `${text.startsWith("-") ? "-" : ""}${coefficient}e${power}`;
 }
+
+// Spark rounds excess scale on CAST. Check the normalized coefficient first
+// so binding a value cannot change its value or its fixture key.
+export function sparkDecimal(value: string): string | undefined {
+  const key = numericKey(value);
+  if (key === "0") return key;
+  const [coefficient, exponent] = key.split("e");
+  if (coefficient === undefined || exponent === undefined) return undefined;
+  const power = BigInt(exponent);
+  const digits = coefficient.startsWith("-")
+    ? coefficient.length - 1
+    : coefficient.length;
+  return power >= -18n && BigInt(digits) + power <= 20n ? key : undefined;
+}

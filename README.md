@@ -15,6 +15,8 @@ via `@effect/tsgo`. The library build emits ESM and declaration files to
 To run the browser tests, install Chromium with `pnpm exec playwright install chromium`
 and run `pnpm playground:test`.
 
+To include the local Apache Spark integration test, set `SPARK_TEST_PYTHON` to a Python interpreter with PySpark 4 installed and run `pnpm test`. The interpreter must be able to start a local Spark session.
+
 ## Run your first query
 
 Use `compute.run` to plan and execute a read in one Effect.
@@ -178,6 +180,49 @@ console.log(
 
 Run `pnpm exec node --import tsx examples/run.ts` after the build above. To read `public.users` and `public.orders`, import `boundLeaderboard` from the example and pass it to `compute.plan`.
 
+## Run a query on Apache Spark SQL
+
+Use `Spark.make` with a Spark 4.x session. The executor receives a SQL statement and a map of named parameters and returns an Effect containing the result rows. For example, with an open session from the Databricks SQL driver for Node.js, pass the map as `namedParameters`. [Driver parameter binding](https://github.com/databricks/databricks-sql-nodejs/blob/main/CHANGELOG.md)
+
+```ts
+import { Effect } from "effect";
+import { Q, Scalar, Spark, sparkCapabilities } from "ehwhat";
+
+const compute = Spark.make(
+  (sql, namedParameters) =>
+    Effect.tryPromise(async () => {
+      const operation = await session.executeStatement(sql, {
+        namedParameters,
+      });
+      try {
+        return await operation.fetchAll();
+      } finally {
+        await operation.close();
+      }
+    }),
+  {
+    dialect: "spark",
+    id: "reports",
+    access: "read-only",
+    capabilities: sparkCapabilities,
+    domains: [{ domain: "sales", database: "spark_catalog" }],
+  },
+);
+
+const users = Q.values({ id: Scalar.int8 }, [{ id: 9007199254740993n }]);
+const byId = Q.where(users, (row) => Q.eq(row.id, Q.param("id", Scalar.int8)));
+const rows = await Effect.runPromise(
+  compute.run(byId, { id: 9007199254740993n }),
+);
+// [{ id: 9007199254740993n }]
+```
+
+For a PySpark session, pass the statement and parameters to `spark.sql(statement, args=parameters)`. Return each result row as a dictionary. [Live integration test](test/spark-live.test.ts) · [SparkSession.sql](https://spark.apache.org/docs/4.0.2/api/python/reference/pyspark.sql/api/pyspark.sql.SparkSession.sql.html)
+
+`plan`, `planDynamic`, `run`, `execute`, and `exactlyOne` work with Spark reads. A read-write target also supports `write` for `INSERT INTO … SELECT`. Returning inserts, server-side prepared handles, and streaming are PostgreSQL-only. Spark uses its native decimal arithmetic. Numeric parameters and fixture values must fit `DECIMAL(38,18)` exactly. Bigints decode to JavaScript `bigint` and decimals decode to strings.
+
+For physical sources, the domain’s `database` names the Spark catalog. For example, `Q.source("sales", ["default", "orders"], fields)` reads `spark_catalog.default.orders` with the configuration above. Planning checks column types, nullability, and binary text collation against Spark catalog metadata. Use nullable descriptors for columns the catalog reports as nullable. Spark can verify declared keys on fixtures. Physical key declarations fail planning because the catalog cannot establish enforced uniqueness.
+
 ## Calculate a summary by region
 
 The following query keeps sales of one to ten units and returns the total value and price range for each region.
@@ -292,6 +337,6 @@ For an existing caller, pass the application service as the first argument to `C
 
 The relational tree keeps each filter and limit at its place during provider substitution. Fixture values and tables share PostgreSQL's evaluation of nulls, equality, ordering and aggregation. Projection tracks field origins so the planner can answer a provider's uniqueness requirement using any visible alias. This avoids enumerating every composite key when relations are joined.
 
-The plan carries the statement kind and the owning compute instance. A write with a result contract validates it inside the same transaction. A prepared handle owns a separate session for its lifetime, so the public API restricts it to reads outside the client's transactions. The implementation targets one PostgreSQL database per compute.
+The plan carries the statement kind and the owning compute instance. A PostgreSQL write with a result contract validates it inside the same transaction. A prepared handle owns a separate session for its lifetime, so the public API restricts it to reads outside the client's transactions. A PostgreSQL compute serves one database. A Spark compute addresses the catalogs configured for its source domains.
 
 From the project root, run `pnpm test` and `pnpm typecheck`. The suite uses embedded PostgreSQL and needs no running database or credentials.

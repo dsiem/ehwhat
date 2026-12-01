@@ -1,5 +1,5 @@
 import { Context, Effect } from "effect";
-import { Compute, Q, Scalar, postgresCapabilities } from "ehwhat";
+import { Compute, Q, Scalar, Spark, postgresCapabilities } from "ehwhat";
 
 class Reader extends Context.Service<Reader, Compute.Compute<"reader">>()(
   "app/Reader",
@@ -76,5 +76,35 @@ export function planningRequirements(
     compute.execute(plan, {});
     const row = yield* compute.exactlyOne(plan, { limit: 1 });
     return row.id satisfies number;
+  });
+}
+
+export function sparkPlanning(
+  spark: Spark.Compute<"reports", Error>,
+  postgres: Compute.Compute<"reports">,
+) {
+  const users = Q.relation("Users", { id: Scalar.int8 });
+  const table = Q.source("app", ["default", "users"], users.fields);
+  const byId = Q.where(Q.from(users), (r) =>
+    Q.eq(r.id, Q.param("id", Scalar.int8)),
+  );
+  const bound = Q.provide(byId, Q.bind(users, Q.table(table)));
+  return Effect.gen(function* () {
+    // @ts-expect-error Users requires a provider.
+    yield* spark.plan(byId);
+    // @ts-expect-error Spark writes cannot return rows.
+    yield* spark.plan(Q.insertInto(table, bound, (row) => row));
+    const plan = yield* spark.plan(bound);
+    // @ts-expect-error A PostgreSQL compute cannot execute a Spark plan.
+    yield* postgres.execute(plan, { id: 1n });
+    // @ts-expect-error Spark execution requires the declared bigint parameter.
+    yield* spark.execute(plan, { id: 1 });
+    // @ts-expect-error A Spark read with a named parameter requires input.
+    yield* spark.run(bound);
+    const row = yield* spark.exactlyOne(plan, { id: 1n });
+    return [
+      plan.explanation.dialect satisfies "spark",
+      row.id satisfies bigint,
+    ];
   });
 }

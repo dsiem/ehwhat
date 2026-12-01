@@ -1,4 +1,5 @@
-import type { Column, ScalarOperator } from "./ir.js";
+import type { Column, ScalarOperator, SqlType } from "./ir.js";
+import type { Dialect } from "./planner-contracts.js";
 import * as Scalar from "./scalar.js";
 
 type Operator = ScalarOperator | "eq";
@@ -8,7 +9,11 @@ interface Policy {
   readonly family: Family;
   readonly min: number;
   readonly max: number;
-  readonly render: (values: readonly string[]) => string;
+  readonly render: (
+    values: readonly string[],
+    dialect: Dialect,
+    resultType: SqlType,
+  ) => string;
 }
 type BinarySymbol =
   | "="
@@ -31,8 +36,15 @@ function binary(
     family,
     min: 2,
     max: 2,
-    render: ([left, right]) =>
-      `(${left} OPERATOR(pg_catalog.${symbol}) ${right})`,
+    render: ([left, right], dialect, resultType) => {
+      if (dialect === "postgres")
+        return `(${left} OPERATOR(pg_catalog.${symbol}) ${right})`;
+      if (symbol === "/" && (resultType === "int4" || resultType === "int8")) {
+        const quotient = `(${left} DIV ${right})`;
+        return resultType === "int4" ? `CAST(${quotient} AS INT)` : quotient;
+      }
+      return `(${left} ${symbol === "~~" ? "LIKE" : symbol} ${right})`;
+    },
   };
 }
 function logical(keyword: "AND" | "OR"): Policy {
@@ -62,17 +74,22 @@ const policies = {
     family: "comparison",
     min: 3,
     max: 3,
-    render: ([value, lower, upper]) =>
-      `((${value} OPERATOR(pg_catalog.>=) ${lower}) AND (${value} OPERATOR(pg_catalog.<=) ${upper}))`,
+    render: ([value, lower, upper], dialect) =>
+      dialect === "spark"
+        ? `(${value} BETWEEN ${lower} AND ${upper})`
+        : `((${value} OPERATOR(pg_catalog.>=) ${lower}) AND (${value} OPERATOR(pg_catalog.<=) ${upper}))`,
   },
   inList: {
     family: "comparison",
     min: 1,
     max: Infinity,
-    render: (values) =>
-      values.length === 1
-        ? `(${values[0]} IS NULL AND FALSE)`
-        : `(${values[0]} OPERATOR(pg_catalog.=) ANY(ARRAY[${values.slice(1).join(", ")}]))`,
+    render: (values, dialect) => {
+      if (values.length === 1) return `(${values[0]} IS NULL AND FALSE)`;
+      const choices = values.slice(1).join(", ");
+      return dialect === "spark"
+        ? `(${values[0]} IN (${choices}))`
+        : `(${values[0]} OPERATOR(pg_catalog.=) ANY(ARRAY[${choices}]))`;
+    },
   },
   like: binary("text", "~~"),
   add: binary("numeric", "+"),
@@ -191,6 +208,8 @@ export function operatorOutput(
 export function operatorSql(
   operator: Operator,
   values: readonly string[],
+  dialect: Dialect,
+  resultType: SqlType,
 ): string {
-  return policies[operator].render(values);
+  return policies[operator].render(values, dialect, resultType);
 }

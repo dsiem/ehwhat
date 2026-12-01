@@ -1,25 +1,6 @@
 import type { Fields, SetOperator } from "./ir.js";
-import { fail, type Path } from "./planner-contracts.js";
-
-const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
-
-export function identifier(name: string, path: Path): string {
-  const utf8 = encoder.encode(name);
-  if (
-    name.length === 0 ||
-    name.includes("\0") ||
-    utf8.length > 63 ||
-    decoder.decode(utf8) !== name
-  ) {
-    fail(
-      "InvalidIdentifier",
-      path,
-      `Invalid PostgreSQL identifier: ${JSON.stringify(name)}`,
-    );
-  }
-  return `"${name.replaceAll('"', '""')}"`;
-}
+import { fail, type Dialect, type Path } from "./planner-contracts.js";
+import { cast, identifier } from "./sql-dialect.js";
 
 export interface Value {
   readonly sql: string;
@@ -35,6 +16,7 @@ interface Sort {
 }
 
 export interface Select {
+  readonly dialect: Dialect;
   readonly from: string;
   readonly columns: Columns;
   readonly where: readonly string[];
@@ -46,8 +28,8 @@ export interface Select {
   readonly limit?: string;
 }
 
-export function scan(from: string, columns: Columns): Select {
-  return { from, columns, where: [], order: [] };
+export function scan(dialect: Dialect, from: string, columns: Columns): Select {
+  return { dialect, from, columns, where: [], order: [] };
 }
 
 export function references(
@@ -78,6 +60,7 @@ export function columnValue(
 }
 
 export function resultItems(
+  dialect: Dialect,
   fields: Fields,
   columns: Columns,
   path: Path,
@@ -87,9 +70,9 @@ export function resultItems(
     const value = columnValue(columns, field, origin);
     const output =
       column.sqlType === "int8" || column.sqlType === "numeric"
-        ? { sql: `${value.sql}::pg_catalog.text` }
+        ? { sql: cast(dialect, value.sql, "text", origin) }
         : value;
-    return selectItem(output, identifier(field, origin));
+    return selectItem(output, identifier(dialect, field, origin));
   });
 }
 
@@ -111,16 +94,24 @@ export function statement(
   order = query.order,
   distinct = false,
 ): string {
-  const sorts = order.map(({ value, direction }) =>
-    direction === "DESC" ? `${value.sql} DESC` : value.sql,
-  );
+  const sorts = order.map(({ value, direction }) => {
+    if (query.dialect === "spark")
+      return `${value.sql} ${direction} NULLS ${direction === "DESC" ? "FIRST" : "LAST"}`;
+    return direction === "DESC" ? `${value.sql} DESC` : value.sql;
+  });
+  const globalSpark =
+    query.dialect === "spark" && query.aggregate?.groupBy.length === 0;
+  // A projection may drop every aggregate. Keep the global group even on empty input.
+  const having = globalSpark
+    ? ["count(*) >= 0", ...(query.aggregate?.having ?? [])]
+    : (query.aggregate?.having ?? []);
   return [
     `SELECT${distinct ? " DISTINCT" : ""} ${selectList(items)} FROM ${query.from}`,
     clause("WHERE", query.where, " AND "),
-    query.aggregate
+    query.aggregate && !globalSpark
       ? ` GROUP BY ${query.aggregate.groupBy.join(", ") || "()"}`
       : "",
-    clause("HAVING", query.aggregate?.having ?? [], " AND "),
+    clause("HAVING", having, " AND "),
     clause("ORDER BY", sorts, ", "),
     query.limit === undefined ? "" : ` LIMIT ${query.limit}`,
   ].join("");
@@ -153,7 +144,7 @@ export function stored(query: Select, withMatch = false) {
       (withMatch ? " OFFSET 0" : ""),
     read(from: string, alias: string): Select {
       return {
-        ...scan(`${from} ${alias}`, references(alias, labels)),
+        ...scan(query.dialect, `${from} ${alias}`, references(alias, labels)),
         order: sorts.map(({ label, direction }) => ({
           value: { sql: `${alias}.${label}`, label },
           direction,
@@ -188,6 +179,7 @@ export function distinctRows(
   const { labels, items } = outputColumns(query, Object.keys(fields));
   const name = alias();
   return scan(
+    query.dialect,
     `(${statement(query, items, [], true)}) ${name}`,
     references(name, labels),
   );
@@ -206,6 +198,7 @@ export function combineRows(
   const rightItems = outputColumns(rhs, Object.keys(fields)).items;
   const name = alias();
   return scan(
+    lhs.dialect,
     `((${statement(lhs, items, [])}) ${operator.toUpperCase()} (${statement(rhs, rightItems, [])})) ${name}`,
     references(name, labels),
   );

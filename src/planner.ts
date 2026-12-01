@@ -7,6 +7,7 @@ import {
   operatorOutput,
   operatorSql,
 } from "./scalar-operators.js";
+import { aggregateSql, cast, identifier, marker } from "./sql-dialect.js";
 import { SharedDefinitions } from "./postgres-definitions.js";
 import {
   columnValue,
@@ -15,7 +16,6 @@ import {
   distinctRows,
   fullJoinInput,
   inputFor,
-  identifier,
   resultItems,
   references,
   scan,
@@ -40,7 +40,6 @@ import type {
 import {
   fail,
   PlanningError,
-  postgresTypeName,
   singleDomainPolicy,
   type BindingOrigin,
   type Capability,
@@ -52,7 +51,8 @@ import {
   type ParameterOrigin,
   type Path,
   type PlanOptions,
-  type PostgresTarget,
+  type SqlTarget,
+  type Dialect,
   type SourceAssumption,
   type SourceOrigin,
   type SqlArgument,
@@ -81,7 +81,11 @@ import {
   validateSetOperands,
 } from "./relational-fields.js";
 
-export { PlanningError, postgresCapabilities } from "./planner-contracts.js";
+export {
+  PlanningError,
+  postgresCapabilities,
+  sparkCapabilities,
+} from "./planner-contracts.js";
 export type {
   Capability,
   Cardinality,
@@ -91,6 +95,7 @@ export type {
   PlanningFailure,
   PlanOptions,
   PostgresTarget,
+  SparkTarget,
   SourceAssumption,
   SqlArgument,
 } from "./planner-contracts.js";
@@ -147,7 +152,7 @@ interface ParameterUse extends ParameterOrigin {
 
 export function compile(
   operation: Operation,
-  target: PostgresTarget,
+  target: SqlTarget,
   options: PlanOptions = {},
 ): Result.Result<CompiledQuery, PlanningError> {
   try {
@@ -180,10 +185,14 @@ class Compiler {
   >();
   private readonly rootScope = new ProviderScope();
 
+  private readonly dialect: Dialect;
+
   constructor(
-    private readonly target: PostgresTarget,
+    private readonly target: SqlTarget,
     private readonly operation: Operation,
-  ) {}
+  ) {
+    this.dialect = target.dialect ?? "postgres";
+  }
 
   compile(requestedSingleDomain: boolean): CompiledQuery {
     const { operation } = this;
@@ -216,7 +225,7 @@ class Compiler {
       fixtureKeys: this.fixtureKeys,
       explanation: {
         target: this.target.id,
-        dialect: "postgres",
+        dialect: this.dialect,
         operation: operation._tag === "Insert" ? "insert" : "read",
         singleDomain,
         definitions: origins,
@@ -254,7 +263,11 @@ class Compiler {
   }
 
   private require(capability: Capability, path: Path): void {
-    if (!this.target.capabilities.includes(capability)) {
+    const configured: readonly Capability[] = this.target.capabilities;
+    if (
+      !configured.includes(capability) ||
+      (this.dialect === "spark" && capability === "returning")
+    ) {
       fail(
         "UnsupportedFeature",
         path,
@@ -290,7 +303,7 @@ class Compiler {
       fail(
         "IncompatibleSource",
         path,
-        `Target ${this.target.id} has no unambiguous PostgreSQL database for source domain ${source.domain}`,
+        `Target ${this.target.id} has no unambiguous ${this.dialect === "spark" ? "Spark catalog" : "PostgreSQL database"} for source domain ${source.domain}`,
       );
     }
 
@@ -306,7 +319,11 @@ class Compiler {
       fields: source.fields,
       keys: source.keys,
     });
-    return `${identifier(schema, path)}.${identifier(table, path)}`;
+    const parts =
+      this.dialect === "spark"
+        ? [binding.database, schema, table]
+        : [schema, table];
+    return parts.map((name) => identifier(this.dialect, name, path)).join(".");
   }
 
   private argument(
@@ -342,15 +359,7 @@ class Compiler {
     if (index === this.arguments.length || nonnegative) {
       this.arguments[index] = { ...expression, nonnegative };
     }
-    if (index >= 65535) {
-      fail(
-        "InvalidExpression",
-        path,
-        "PostgreSQL supports at most 65535 bind parameters",
-      );
-    }
-
-    return `$${index + 1}::${postgresTypeName(expression.column.sqlType, path)}`;
+    return marker(this.dialect, index, expression.column.sqlType, path);
   }
 
   private scalar(
@@ -416,10 +425,12 @@ class Compiler {
         return {
           ...operatorOutput("eq", [left, right]),
           value: (...rows) => ({
-            sql: operatorSql("eq", [
-              left.value(...rows).sql,
-              right.value(...rows).sql,
-            ]),
+            sql: operatorSql(
+              "eq",
+              [left.value(...rows).sql, right.value(...rows).sql],
+              this.dialect,
+              "boolean",
+            ),
           }),
         };
       }
@@ -433,12 +444,15 @@ class Compiler {
         );
         const issue = operatorIssue(expression.operator, operands);
         if (issue) return fail("InvalidExpression", path, issue);
+        const output = operatorOutput(expression.operator, operands);
         return {
-          ...operatorOutput(expression.operator, operands),
+          ...output,
           value: (...rows) => ({
             sql: operatorSql(
               expression.operator,
               operands.map((value) => value.value(...rows).sql),
+              this.dialect,
+              output.sqlType,
             ),
           }),
         };
@@ -483,7 +497,12 @@ class Compiler {
         [...path, call.name],
       );
     const value: ValueSql = (...rows) => ({
-      sql: `pg_catalog.${call.name}(${argument ? argument.value(rows[index]).sql : "*"})`,
+      sql: aggregateSql(
+        this.dialect,
+        call.name,
+        argument ? argument.value(rows[index]).sql : "*",
+        argument?.sqlType,
+      ),
     });
     switch (call.name) {
       case "count":
@@ -571,7 +590,7 @@ class Compiler {
         const query = relation.build();
         return statement(
           query,
-          resultItems(relation.fields, query.columns, ["result"]),
+          resultItems(this.dialect, relation.fields, query.columns, ["result"]),
         );
       },
     };
@@ -782,7 +801,10 @@ class Compiler {
         "LIMIT requires a non-nullable integer",
       );
     }
-    return limit.value().sql;
+    const value = limit.value().sql;
+    return this.dialect === "spark" && limit.sqlType === "int8"
+      ? cast("spark", value, "int4", path)
+      : value;
   }
 
   private logical(
@@ -889,13 +911,17 @@ class Compiler {
     const labels = new Map(
       Object.keys(fields).map((name) => [
         name,
-        identifier(name, [...path, name]),
+        identifier(this.dialect, name, [...path, name]),
       ]),
     );
     return {
       build: () => {
         const alias = this.alias();
-        return scan(`${table} ${alias}`, references(alias, labels));
+        return scan(
+          this.dialect,
+          `${table} ${alias}`,
+          references(alias, labels),
+        );
       },
       fields,
       order: "none",
@@ -954,9 +980,8 @@ class Compiler {
 
     const labels = new Map(entries.map(([name], index) => [name, `c${index}`]));
     const names = labels.size ? [...labels.values()].join(", ") : "unit";
-    const empty = entries.map(
-      ([name, { sqlType }]) =>
-        `NULL::${postgresTypeName(sqlType, [...path, name])}`,
+    const empty = entries.map(([name, { sqlType }]) =>
+      cast(this.dialect, "NULL", sqlType, [...path, name]),
     );
     const source = rows.length
       ? `VALUES ${rows.join(", ")}`
@@ -965,6 +990,7 @@ class Compiler {
       build: () => {
         const alias = this.alias();
         return scan(
+          this.dialect,
           `(${source}) ${alias}(${names})`,
           references(alias, labels),
         );
@@ -1013,7 +1039,7 @@ class Compiler {
         let lhs: Select;
         let rhs: Select;
         let match = "";
-        if (node.kind === "full") {
+        if (node.kind === "full" && this.dialect === "postgres") {
           const leftInput = fullJoinInput(left.build(), this.alias);
           const rightInput = fullJoinInput(right.build(), this.alias);
           lhs = leftInput.query;
@@ -1032,7 +1058,7 @@ class Compiler {
           node.kind === "inner" ? "JOIN" : `${node.kind.toUpperCase()} JOIN`;
         const from = `(${lhs.from} ${keyword} ${rhs.from} ON ${on})`;
         return {
-          ...scan(from, projection(lhs.columns, rhs.columns)),
+          ...scan(this.dialect, from, projection(lhs.columns, rhs.columns)),
           where: [...lhs.where, ...rhs.where],
         };
       },
@@ -1124,7 +1150,7 @@ class Compiler {
           `Insert input field ${name} does not match the target storage representation or nullability`,
         );
       }
-      return identifier(name, [...path, name]);
+      return identifier(this.dialect, name, [...path, name]);
     });
     const insert = (target: string) => {
       const query = input.build();
@@ -1149,7 +1175,7 @@ class Compiler {
     const labels = new Map(
       Object.keys(fields).map((name) => [
         name,
-        identifier(name, [...returningPath, name]),
+        identifier(this.dialect, name, [...returningPath, name]),
       ]),
     );
     const scope: Scope = [[returning.binder, fields]];
@@ -1165,6 +1191,7 @@ class Compiler {
         const alias = this.alias();
         const columns = references(alias, labels);
         const items = resultItems(
+          this.dialect,
           operation.fields,
           output(columns),
           returningPath,
