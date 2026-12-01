@@ -1,7 +1,10 @@
-import { Context, Effect } from "effect";
+import { Context, Effect, type Schema } from "effect";
+import type { SqlError } from "effect/sql/SqlError";
 import { makeClient } from "ehwhat/duckdb";
 import {
+  type CatalogError,
   Compute,
+  type PlanningError,
   Q,
   Scalar,
   Spark,
@@ -116,6 +119,66 @@ export function sparkPlanning(
     ];
   });
 }
+
+type SharedCodec = Schema.Codec<bigint, string, "read-id", "write-id">;
+
+function sharedOperations<T extends string, D extends Compute.Dialect, E>(
+  compute: Compute.QueryOperations<T, D, E>,
+  codec: SharedCodec,
+) {
+  const values = Q.select(Q.values({}, [{}]), () => ({
+    id: Q.param("id", Scalar.make("int8", codec)),
+  }));
+  const table = Q.source("sales", ["main", "items"], values.fields);
+  return Effect.gen(function* () {
+    const read = yield* compute.plan(values);
+    // @ts-expect-error All engines require the query's named bigint parameter.
+    compute.exactlyOne(read, {});
+    // @ts-expect-error Only the SQL-client adapters offer prepared handles.
+    compute.prepare(read);
+    const row = yield* compute.exactlyOne(read, { id: 1n });
+    const insert = yield* compute.plan(Q.insertInto(table, values));
+    yield* compute.write(insert, { id: row.id });
+    // @ts-expect-error Returning inserts require a SQL-client compute.
+    compute.plan(Q.insertInto(table, values, (r) => r));
+    return read.explanation.dialect;
+  });
+}
+
+export function sharedCallers(
+  postgres: Compute.Compute<"reports">,
+  duck: Compute.Compute<"reports", "duckdb">,
+  spark: Spark.Compute<"reports", "SparkSessionError">,
+  codec: SharedCodec,
+) {
+  return {
+    postgres: sharedOperations(postgres, codec),
+    duckdb: sharedOperations(duck, codec),
+    spark: sharedOperations(spark, codec),
+  };
+}
+
+type Shared = ReturnType<typeof sharedCallers>;
+type CommonError =
+  | PlanningError
+  | CatalogError
+  | Compute.ExecutionError
+  | Compute.CardinalityError;
+type Assert<T extends true> = T;
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
+    ? true
+    : false;
+export type SharedContracts = [
+  Assert<Equal<Effect.Success<Shared["postgres"]>, "postgres">>,
+  Assert<Equal<Effect.Success<Shared["duckdb"]>, "duckdb">>,
+  Assert<Equal<Effect.Success<Shared["spark"]>, "spark">>,
+  Assert<Equal<Effect.Error<Shared["postgres"]>, CommonError | SqlError>>,
+  Assert<
+    Equal<Effect.Error<Shared["spark"]>, CommonError | "SparkSessionError">
+  >,
+  Assert<Equal<Effect.Services<Shared["spark"]>, "read-id" | "write-id">>,
+];
 
 export function duckdbPlanning(postgres: Compute.Compute<"reports">) {
   return Effect.gen(function* () {

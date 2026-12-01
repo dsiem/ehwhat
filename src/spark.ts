@@ -1,24 +1,13 @@
 import { Effect } from "effect";
-import type { CatalogError } from "./catalog.js";
 import {
-  type CardinalityError,
-  type ClosedRead,
   decodeExactlyOne,
-  type ExecutionError,
   makePlans,
-  type RunInput,
+  type Operations,
   type SqlValue,
   type TargetPlan,
 } from "./compute-plans.js";
-import type { PlanningError, PlanOptions, SparkTarget } from "./planner.js";
-import type {
-  Command,
-  Input,
-  Query,
-  Row,
-  Services,
-  Statement,
-} from "./query.js";
+import type { SparkTarget } from "./planner.js";
+import type { Command, Query, Statement } from "./query.js";
 import { validateSparkCatalog } from "./spark-catalog.js";
 import { sparkParameterName } from "./sql-dialect.js";
 
@@ -34,41 +23,11 @@ export type Plan<
   Target extends string = string,
 > = TargetPlan<Q, Target, { readonly dialect: "spark" }>;
 
-type PlanStatement<Target extends string, S extends Statement, E> = <
-  Q extends S,
->(
-  query: Q,
-  options?: PlanOptions,
-) => Effect.Effect<Plan<Q, Target>, PlanningError | CatalogError | E>;
-
-export interface Compute<Target extends string, E> {
-  readonly plan: PlanStatement<Target, ClosedRead | Command<never, never>, E>;
-  readonly planDynamic: PlanStatement<Target, Statement, E>;
-  readonly run: <Q extends ClosedRead>(
-    query: Q,
-    ...args: RunInput<NoInfer<Q>>
-  ) => Effect.Effect<
-    ReadonlyArray<Row<Q>>,
-    PlanningError | CatalogError | ExecutionError | E,
-    Services<Q>
-  >;
-  readonly execute: <Q extends Query>(
-    plan: Plan<Q, Target>,
-    input: NoInfer<Input<Q>>,
-  ) => Effect.Effect<ReadonlyArray<Row<Q>>, ExecutionError | E, Services<Q>>;
-  readonly exactlyOne: <Q extends Query>(
-    plan: Plan<Q, Target>,
-    input: NoInfer<Input<Q>>,
-  ) => Effect.Effect<
-    Row<Q>,
-    CardinalityError | ExecutionError | E,
-    Services<Q>
-  >;
-  readonly write: <Q extends Command>(
-    plan: Plan<Q, Target>,
-    input: NoInfer<Input<Q>>,
-  ) => Effect.Effect<void, ExecutionError | E, Services<Q>>;
-}
+export type Compute<Target extends string, E> = Operations<
+  Target,
+  { readonly dialect: "spark" },
+  E
+>;
 
 export function make<const Target extends string, E>(
   executeSql: ExecuteSql<E>,

@@ -11,40 +11,32 @@ import {
 import { SqlClient } from "effect/sql";
 import type { Connection } from "effect/sql/SqlConnection";
 import type { SqlError } from "effect/sql/SqlError";
-import {
-  type CompiledQuery,
-  type DuckDBTarget,
-  type PlanOptions,
-  type PostgresTarget,
-  type PlanningError,
-} from "./planner.js";
-import type { CatalogError } from "./catalog.js";
+import type { CompiledQuery, DuckDBTarget, PostgresTarget } from "./planner.js";
+import type { Dialect } from "./planner-contracts.js";
 import { validateCatalog } from "./sql-client-catalog.js";
 import { prepareDuckDB } from "./duckdb-connection.js";
 import { sqlTypeName } from "./sql-dialect.js";
-import {
-  type Command,
-  type Input,
-  type Query,
-  type Returning,
-  type Row,
-  type Services,
-  type Statement,
+import type {
+  Input,
+  Query,
+  Returning,
+  Row,
+  Services,
+  Statement,
 } from "./query.js";
 
-export { CardinalityError, ExecutionError } from "./compute-plans.js";
 import {
-  type CardinalityError,
-  type ClosedRead,
-  type ClosedStatement,
   decodeExactlyOne,
   ExecutionError,
   invalid,
   makePlans,
-  type RunInput,
+  type Operations,
   type TargetPlan,
   type TargetDialect,
 } from "./compute-plans.js";
+
+export { CardinalityError, ExecutionError } from "./compute-plans.js";
+export type { Dialect } from "./planner-contracts.js";
 
 type ClientDialect = "postgres" | "duckdb";
 
@@ -59,41 +51,28 @@ export interface Prepared<Q extends Query> {
     input: NoInfer<Input<Q>>,
   ) => Effect.Effect<ReadonlyArray<Row<Q>>, ComputeError, Services<Q>>;
 }
-type PlanStatement<
+/** Shared operations for programs that plan and execute on the same compute. */
+export type QueryOperations<
   Target extends string,
-  D extends ClientDialect,
-  S extends Statement,
-> = <Q extends S>(
-  query: Q,
-  options?: PlanOptions,
-) => Effect.Effect<Plan<Q, Target, D>, PlanningError | CatalogError | SqlError>;
+  D extends Dialect,
+  E,
+> = Operations<
+  Target,
+  { readonly dialect: D } & (D extends "spark"
+    ? unknown
+    : { readonly database: string }),
+  E
+>;
 
 export interface Compute<
   Target extends string = string,
   D extends ClientDialect = "postgres",
+> extends Operations<
+  Target,
+  { readonly database: string; readonly dialect: D },
+  SqlError,
+  Statement
 > {
-  readonly plan: PlanStatement<Target, D, ClosedStatement>;
-  readonly planDynamic: PlanStatement<Target, D, Statement>;
-  readonly run: <Q extends ClosedRead>(
-    query: Q,
-    ...args: RunInput<NoInfer<Q>>
-  ) => Effect.Effect<
-    ReadonlyArray<Row<Q>>,
-    PlanningError | CatalogError | ComputeError,
-    Services<Q>
-  >;
-  readonly write: <Q extends Command>(
-    plan: Plan<Q, Target, D>,
-    input: NoInfer<Input<Q>>,
-  ) => Effect.Effect<void, ComputeError, Services<Q>>;
-  readonly execute: <Q extends Query | Returning>(
-    plan: Plan<Q, Target, D>,
-    input: NoInfer<Input<Q>>,
-  ) => Effect.Effect<ReadonlyArray<Row<Q>>, ComputeError, Services<Q>>;
-  readonly exactlyOne: <Q extends Query | Returning>(
-    plan: Plan<Q, Target, D>,
-    input: NoInfer<Input<Q>>,
-  ) => Effect.Effect<Row<Q>, ComputeError | CardinalityError, Services<Q>>;
   readonly stream: <Q extends Query>(
     plan: Plan<Q, Target, D>,
     input: NoInfer<Input<Q>>,

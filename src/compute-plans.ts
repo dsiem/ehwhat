@@ -8,13 +8,16 @@ import {
   type SqlTarget,
   type SourceAssumption,
 } from "./planner.js";
+import type { CatalogError } from "./catalog.js";
 import type { Fields } from "./ir.js";
 import { dialectName, sqlTypeName } from "./sql-dialect.js";
 import { encodeFixedDecimal, numericKey, numericPattern } from "./numeric.js";
 import {
   isStatement,
+  type Command,
   type Input,
   type Query,
+  type Returning,
   type Row,
   type Services,
   type Statement,
@@ -63,11 +66,63 @@ export interface TargetPlan<
       readonly access: SqlTarget["access"];
     };
 }
-export type ClosedStatement = Statement<Fields, never, never>;
-export type ClosedRead = Query<Fields, never, never>;
-export type RunInput<Q extends ClosedRead> = keyof Input<Q> extends never
+type ClosedStatement = Statement<Fields, never, never>;
+type ClosedRead = Query<Fields, never, never>;
+type RunInput<Q extends ClosedRead> = keyof Input<Q> extends never
   ? [input?: Input<Q>]
   : [input: Input<Q>];
+
+type PlanStatement<
+  Target extends string,
+  Info extends object,
+  E,
+  S extends Statement,
+> = <Q extends S>(
+  query: Q,
+  options?: PlanOptions,
+) => Effect.Effect<
+  TargetPlan<Q, Target, Info>,
+  PlanningError | CatalogError | E
+>;
+
+export interface Operations<
+  Target extends string,
+  Info extends object,
+  E,
+  Supported extends Statement = Query | Command,
+> {
+  readonly plan: PlanStatement<
+    Target,
+    Info,
+    E,
+    Extract<ClosedStatement, Supported>
+  >;
+  readonly planDynamic: PlanStatement<Target, Info, E, Statement>;
+  readonly run: <Q extends ClosedRead>(
+    query: Q,
+    ...args: RunInput<NoInfer<Q>>
+  ) => Effect.Effect<
+    ReadonlyArray<Row<Q>>,
+    PlanningError | CatalogError | ExecutionError | E,
+    Services<Q>
+  >;
+  readonly execute: <Q extends Extract<Supported, Query | Returning>>(
+    plan: TargetPlan<Q, Target, Info>,
+    input: NoInfer<Input<Q>>,
+  ) => Effect.Effect<ReadonlyArray<Row<Q>>, ExecutionError | E, Services<Q>>;
+  readonly exactlyOne: <Q extends Extract<Supported, Query | Returning>>(
+    plan: TargetPlan<Q, Target, Info>,
+    input: NoInfer<Input<Q>>,
+  ) => Effect.Effect<
+    Row<Q>,
+    CardinalityError | ExecutionError | E,
+    Services<Q>
+  >;
+  readonly write: <Q extends Command>(
+    plan: TargetPlan<Q, Target, Info>,
+    input: NoInfer<Input<Q>>,
+  ) => Effect.Effect<void, ExecutionError | E, Services<Q>>;
+}
 
 export const invalid = (
   message: string,
