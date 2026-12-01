@@ -1,6 +1,6 @@
 import type { Fields, SetOperator } from "./ir.js";
 import { fail, type Dialect, type Path } from "./planner-contracts.js";
-import { cast, identifier } from "./sql-dialect.js";
+import { alignDuckDBDecimal, cast, identifier } from "./sql-dialect.js";
 
 export interface Value {
   readonly sql: string;
@@ -95,7 +95,7 @@ export function statement(
   distinct = false,
 ): string {
   const sorts = order.map(({ value, direction }) => {
-    if (query.dialect === "spark")
+    if (query.dialect !== "postgres")
       return `${value.sql} ${direction} NULLS ${direction === "DESC" ? "FIRST" : "LAST"}`;
     return direction === "DESC" ? `${value.sql} DESC` : value.sql;
   });
@@ -196,6 +196,25 @@ export function combineRows(
   const rhs = derived(right, alias);
   const { labels, items } = outputColumns(lhs, Object.keys(fields));
   const rightItems = outputColumns(rhs, Object.keys(fields)).items;
+  if (
+    lhs.dialect === "duckdb" &&
+    Object.values(fields).some((column) => column.sqlType === "numeric")
+  ) {
+    const l = alias();
+    const r = alias();
+    const read = (source: string, other: string) => {
+      const items = Array.from(labels, ([field, label]) => {
+        const value = `${source}.${label}`;
+        if (fields[field]?.sqlType !== "numeric") return value;
+        const peer = `(SELECT ${label} FROM ${other} LIMIT 0)`;
+        return `${alignDuckDBDecimal(value, peer)} AS ${label}`;
+      });
+      return `SELECT ${items.join(", ")} FROM ${source}`;
+    };
+    const name = alias();
+    const sql = `WITH ${l} AS (${statement(lhs, items, [])}), ${r} AS (${statement(rhs, rightItems, [])}) ${read(l, r)} ${operator.toUpperCase()} ${read(r, l)}`;
+    return scan(lhs.dialect, `(${sql}) ${name}`, references(name, labels));
+  }
   const name = alias();
   return scan(
     lhs.dialect,

@@ -22,6 +22,8 @@ export const postgresCapabilities = Object.freeze([
   "returning",
 ] as const);
 
+export const duckdbCapabilities = postgresCapabilities;
+
 export type Capability = (typeof postgresCapabilities)[number];
 
 export interface PlanOptions {
@@ -47,7 +49,12 @@ export interface SparkTarget extends TargetConfig {
   readonly capabilities: readonly (typeof sparkCapabilities)[number][];
 }
 
-export type SqlTarget = PostgresTarget | SparkTarget;
+export interface DuckDBTarget extends TargetConfig {
+  readonly dialect: "duckdb";
+  readonly capabilities: readonly Capability[];
+}
+
+export type SqlTarget = PostgresTarget | SparkTarget | DuckDBTarget;
 export type Dialect = NonNullable<SqlTarget["dialect"]>;
 
 export type PlanningFailure =

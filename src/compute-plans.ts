@@ -5,12 +5,11 @@ import {
   type CompiledQuery,
   type Explanation,
   type PlanOptions,
-  type PostgresTarget,
+  type SqlTarget,
   type SourceAssumption,
-  type SparkTarget,
 } from "./planner.js";
 import type { Fields } from "./ir.js";
-import { sparkDecimal, numericKey, numericPattern } from "./numeric.js";
+import { encodeFixedDecimal, numericKey, numericPattern } from "./numeric.js";
 import {
   isStatement,
   type Input,
@@ -51,7 +50,7 @@ export interface TargetPlan<
   readonly sql: string;
   readonly explanation: Explanation &
     Info & {
-      readonly access: PostgresTarget["access"];
+      readonly access: SqlTarget["access"];
     };
 }
 export type ClosedStatement = Statement<Fields, never, never>;
@@ -128,14 +127,21 @@ const encode = (compiled: CompiledQuery, input: unknown) =>
             );
           }
           if (
-            compiled.explanation.dialect === "spark" &&
+            compiled.explanation.dialect !== "postgres" &&
             arg.column.sqlType === "numeric" &&
             typeof encoded === "string"
           ) {
-            const decimal = sparkDecimal(encoded);
+            const decimal = encodeFixedDecimal(
+              encoded,
+              compiled.explanation.dialect,
+            );
             return decimal === undefined
               ? Effect.fail(
-                  invalid("Value must fit Spark DECIMAL(38,18) exactly"),
+                  invalid(
+                    compiled.explanation.dialect === "spark"
+                      ? "Value must fit Spark DECIMAL(38,18) exactly"
+                      : "Value must fit DuckDB DECIMAL(28,9) exactly",
+                  ),
                 )
               : Effect.succeed(decimal);
           }
@@ -215,18 +221,23 @@ function freezeExplanation<T>(value: T): T {
   return value;
 }
 
+export type TargetDialect<T extends SqlTarget> = T extends {
+  readonly dialect: infer D extends Explanation["dialect"];
+}
+  ? D
+  : "postgres";
+
 export function makePlans<
-  const Target extends (PostgresTarget | SparkTarget) & {
-    readonly dialect: Explanation["dialect"];
-  },
+  const Id extends string,
+  const Target extends SqlTarget,
   const Metadata extends object,
   E,
 >(
-  configured: Target,
+  configured: Target & { readonly id: Id },
   metadata: Metadata,
   validate: (sources: readonly SourceAssumption[]) => Effect.Effect<void, E>,
 ) {
-  type Info = Metadata & { readonly dialect: Target["dialect"] };
+  type Info = Metadata & { readonly dialect: TargetDialect<Target> };
   const target = {
     ...configured,
     domains: configured.domains.map((domain) => ({ ...domain })),
@@ -236,7 +247,7 @@ export function makePlans<
   // The instance registry is heterogeneous. Its private plan key restores the
   // row codec and service types checked when this specific plan was compiled.
   const checked = <Q extends Statement>(
-    plan: TargetPlan<Q, Target["id"], Info>,
+    plan: TargetPlan<Q, Id, Info>,
     ...kinds: readonly Statement["kind"][]
   ) => {
     const compiled = plans.get(plan);
@@ -295,7 +306,7 @@ export function makePlans<
           ...metadata,
           access: target.access,
         }),
-      }) as TargetPlan<Q, Target["id"], Info>;
+      }) as TargetPlan<Q, Id, Info>;
       plans.set(plan, compiled);
       return plan;
     });

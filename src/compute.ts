@@ -9,13 +9,17 @@ import {
   Stream,
 } from "effect";
 import { SqlClient } from "effect/sql";
+import type { Connection } from "effect/sql/SqlConnection";
 import type { SqlError } from "effect/sql/SqlError";
 import {
+  type CompiledQuery,
+  type DuckDBTarget,
   type PlanOptions,
   type PostgresTarget,
   type PlanningError,
 } from "./planner.js";
 import { validateCatalog, type CatalogError } from "./catalog.js";
+import { prepareDuckDB } from "./duckdb-connection.js";
 import { postgresTypeName } from "./planner-contracts.js";
 import {
   type Command,
@@ -37,30 +41,37 @@ import {
   makePlans,
   type RunInput,
   type TargetPlan,
+  type TargetDialect,
 } from "./compute-plans.js";
+
+type ClientDialect = "postgres" | "duckdb";
 
 export type ComputeError = ExecutionError | SqlError;
 export type Plan<
   Q extends Statement,
   Target extends string = string,
-> = TargetPlan<
-  Q,
-  Target,
-  { readonly database: string; readonly dialect: "postgres" }
->;
+  D extends ClientDialect = "postgres",
+> = TargetPlan<Q, Target, { readonly database: string; readonly dialect: D }>;
 export interface Prepared<Q extends Query> {
   readonly execute: (
     input: NoInfer<Input<Q>>,
   ) => Effect.Effect<ReadonlyArray<Row<Q>>, ComputeError, Services<Q>>;
 }
-type PlanStatement<Target extends string, S extends Statement> = <Q extends S>(
+type PlanStatement<
+  Target extends string,
+  D extends ClientDialect,
+  S extends Statement,
+> = <Q extends S>(
   query: Q,
   options?: PlanOptions,
-) => Effect.Effect<Plan<Q, Target>, PlanningError | CatalogError | SqlError>;
+) => Effect.Effect<Plan<Q, Target, D>, PlanningError | CatalogError | SqlError>;
 
-export interface Compute<Target extends string = string> {
-  readonly plan: PlanStatement<Target, ClosedStatement>;
-  readonly planDynamic: PlanStatement<Target, Statement>;
+export interface Compute<
+  Target extends string = string,
+  D extends ClientDialect = "postgres",
+> {
+  readonly plan: PlanStatement<Target, D, ClosedStatement>;
+  readonly planDynamic: PlanStatement<Target, D, Statement>;
   readonly run: <Q extends ClosedRead>(
     query: Q,
     ...args: RunInput<NoInfer<Q>>
@@ -70,23 +81,23 @@ export interface Compute<Target extends string = string> {
     Services<Q>
   >;
   readonly write: <Q extends Command>(
-    plan: Plan<Q, Target>,
+    plan: Plan<Q, Target, D>,
     input: NoInfer<Input<Q>>,
   ) => Effect.Effect<void, ComputeError, Services<Q>>;
   readonly execute: <Q extends Query | Returning>(
-    plan: Plan<Q, Target>,
+    plan: Plan<Q, Target, D>,
     input: NoInfer<Input<Q>>,
   ) => Effect.Effect<ReadonlyArray<Row<Q>>, ComputeError, Services<Q>>;
   readonly exactlyOne: <Q extends Query | Returning>(
-    plan: Plan<Q, Target>,
+    plan: Plan<Q, Target, D>,
     input: NoInfer<Input<Q>>,
   ) => Effect.Effect<Row<Q>, ComputeError | CardinalityError, Services<Q>>;
   readonly stream: <Q extends Query>(
-    plan: Plan<Q, Target>,
+    plan: Plan<Q, Target, D>,
     input: NoInfer<Input<Q>>,
   ) => Stream.Stream<Row<Q>, ComputeError, Services<Q>>;
   readonly prepare: <Q extends Query>(
-    plan: Plan<Q, Target>,
+    plan: Plan<Q, Target, D>,
   ) => Effect.Effect<Prepared<Q>, ComputeError, Scope.Scope>;
 }
 let preparedId = 0;
@@ -105,24 +116,83 @@ function acquirePrepared<A, E>(acquire: Effect.Effect<A, E, Scope.Scope>) {
   );
 }
 
-export interface ComputeConfig<Target extends string = string> {
-  readonly target: PostgresTarget & { readonly id: Target };
+function preparePostgres(
+  connection: Connection,
+  compiled: Pick<CompiledQuery, "sql" | "arguments">,
+) {
+  return Effect.gen(function* () {
+    const name = `effect_query_${++preparedId}`;
+    yield* Effect.acquireRelease(
+      connection.executeUnprepared(
+        `PREPARE ${name} AS ${compiled.sql}`,
+        [],
+        undefined,
+      ),
+      () =>
+        connection
+          .executeUnprepared(`DEALLOCATE ${name}`, [], undefined)
+          .pipe(Effect.orDie),
+    );
+    const types = compiled.arguments.map((arg) =>
+      postgresTypeName(arg.column.sqlType),
+    );
+    const argumentsSql = types
+      .map((type, i) => `pg_catalog.quote_nullable($${i + 1}::${type})`)
+      .join(", ");
+    const formatSql = `SELECT pg_catalog.format('EXECUTE ${name}(%s)', pg_catalog.array_to_string(ARRAY[${argumentsSql}], ', ')) AS statement`;
+    return (args: readonly unknown[]) =>
+      Effect.gen(function* () {
+        let statement = `EXECUTE ${name}`;
+        if (args.length > 0) {
+          const formatted = yield* connection.execute(
+            formatSql,
+            args,
+            undefined,
+          );
+          const row = formatted[0];
+          if (
+            typeof row !== "object" ||
+            row === null ||
+            typeof row.statement !== "string"
+          )
+            return yield* Effect.fail(
+              invalid(
+                "PostgreSQL could not format prepared arguments",
+                undefined,
+                "Protocol",
+              ),
+            );
+          statement = row.statement;
+        }
+        return yield* connection.executeUnprepared(statement, [], undefined);
+      });
+  });
+}
+
+export interface ComputeConfig<
+  Target extends string = string,
+  Backend extends PostgresTarget | DuckDBTarget = PostgresTarget,
+> {
+  readonly target: Backend & { readonly id: Target };
   readonly database: string;
 }
 
-export const make = <const Target extends string>(
+export function make<
+  const Target extends string,
+  const Backend extends PostgresTarget | DuckDBTarget = PostgresTarget,
+>(
   sqlClient: SqlClient.SqlClient,
-  config: ComputeConfig<Target>,
-): Compute<Target> => {
-  const database = config.database;
+  config: ComputeConfig<Target, Backend>,
+): Compute<Target, TargetDialect<Backend>> {
+  type D = TargetDialect<Backend>;
+  const { database, target } = config;
+  const dialect = target.dialect ?? "postgres";
   const sql = sqlClient.withoutTransforms();
-  const { checked, planDynamic } = makePlans(
-    { ...config.target, dialect: "postgres" },
-    { database },
-    (sources) => validateCatalog(sql, database, sources),
+  const { checked, planDynamic } = makePlans(target, { database }, (sources) =>
+    validateCatalog(sql, database, sources, dialect),
   );
   const consume = <Q extends Query | Returning, A, E>(
-    plan: Plan<Q, Target>,
+    plan: Plan<Q, Target, D>,
     input: unknown,
     consumeRows: (
       rows: ReadonlyArray<object>,
@@ -137,29 +207,31 @@ export const make = <const Target extends string>(
       const result = sql
         .unsafe(program.sql, args)
         .pipe(Effect.flatMap((rows) => consumeRows(rows, program.decode)));
-      const execution =
-        plan.kind === "returning" ? sql.withTransaction(result) : result;
-      return yield* execution;
+      if (plan.kind !== "returning") return yield* result;
+      if (dialect === "duckdb") {
+        yield* outsideTransaction(
+          "DuckDB returning inserts require their own transaction",
+        );
+      }
+      return yield* sql.withTransaction(result);
     });
 
   const executeRows = <Q extends Query | Returning>(
-    plan: Plan<Q, Target>,
+    plan: Plan<Q, Target, D>,
     input: unknown,
   ) =>
     consume(plan, input, (rows, decodeRow) => Effect.forEach(rows, decodeRow));
 
-  const requireIndependentSession = Effect.flatMap(
-    Effect.serviceOption(sql.transactionService),
-    (transaction) =>
-      Option.isSome(transaction)
-        ? Effect.fail(
-            invalid(
-              "Prepared handles require a session outside the caller's transaction",
-              undefined,
-              "SessionConflict",
-            ),
-          )
-        : Effect.void,
+  const outsideTransaction = (message: string) =>
+    Effect.flatMap(
+      Effect.serviceOption(sql.transactionService),
+      (transaction) =>
+        Option.isSome(transaction)
+          ? Effect.fail(invalid(message, undefined, "SessionConflict"))
+          : Effect.void,
+    );
+  const requireIndependentSession = outsideTransaction(
+    "Prepared handles require a session outside the caller's transaction",
   );
   return {
     plan: planDynamic,
@@ -197,23 +269,14 @@ export const make = <const Target extends string>(
             .stream.pipe(Stream.mapEffect(compiled.decode));
         }),
       ),
-    prepare: <Q extends Query>(plan: Plan<Q, Target>) =>
+    prepare: <Q extends Query>(plan: Plan<Q, Target, D>) =>
       Effect.gen(function* () {
         const compiled = yield* checked(plan, "read");
         yield* requireIndependentSession;
         const connection = yield* sql.reserve;
-        const name = `effect_query_${++preparedId}`;
-        yield* Effect.acquireRelease(
-          connection.executeUnprepared(
-            `PREPARE ${name} AS ${compiled.sql}`,
-            [],
-            undefined,
-          ),
-          () =>
-            connection
-              .executeUnprepared(`DEALLOCATE ${name}`, [], undefined)
-              .pipe(Effect.orDie),
-        );
+        const executePrepared = yield* dialect === "duckdb"
+          ? prepareDuckDB(connection, compiled.sql)
+          : preparePostgres(connection, compiled);
         const semaphore = yield* Semaphore.make(1);
         let open = true;
         yield* Effect.addFinalizer(() =>
@@ -223,13 +286,6 @@ export const make = <const Target extends string>(
             }),
           ),
         );
-        const types = compiled.arguments.map((arg) =>
-          postgresTypeName(arg.column.sqlType),
-        );
-        const argumentsSql = types
-          .map((type, i) => `pg_catalog.quote_nullable($${i + 1}::${type})`)
-          .join(", ");
-        const formatSql = `SELECT pg_catalog.format('EXECUTE ${name}(%s)', pg_catalog.array_to_string(ARRAY[${argumentsSql}], ', ')) AS statement`;
         const execute = (input: Input<Q>) =>
           Effect.gen(function* () {
             if (!open)
@@ -237,33 +293,7 @@ export const make = <const Target extends string>(
                 invalid("Prepared statement is closed", undefined, "Closed"),
               );
             const args = yield* compiled.encode(input);
-            let statement = `EXECUTE ${name}`;
-            if (args.length > 0) {
-              const formatted = yield* connection.execute(
-                formatSql,
-                args,
-                undefined,
-              );
-              const row = formatted[0];
-              if (
-                typeof row !== "object" ||
-                row === null ||
-                typeof row.statement !== "string"
-              )
-                return yield* Effect.fail(
-                  invalid(
-                    "PostgreSQL could not format prepared arguments",
-                    undefined,
-                    "Protocol",
-                  ),
-                );
-              statement = row.statement;
-            }
-            const rows = yield* connection.executeUnprepared(
-              statement,
-              [],
-              undefined,
-            );
+            const rows = yield* executePrepared(args);
             return yield* Effect.forEach(rows, compiled.decode);
           });
         return {
@@ -275,11 +305,18 @@ export const make = <const Target extends string>(
         };
       }).pipe(acquirePrepared),
   };
-};
+}
 
-export const layer = <Id, const Target extends string>(
-  service: Context.Service<Id, Compute<NoInfer<Target>>>,
-  config: ComputeConfig<Target>,
+export const layer = <
+  Id,
+  const Target extends string,
+  const Backend extends PostgresTarget | DuckDBTarget = PostgresTarget,
+>(
+  service: Context.Service<
+    Id,
+    Compute<NoInfer<Target>, NoInfer<TargetDialect<Backend>>>
+  >,
+  config: ComputeConfig<Target, Backend>,
 ) =>
   Layer.effect(
     service,

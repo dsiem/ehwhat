@@ -15,7 +15,8 @@
     "verbatimModuleSyntax": true,
     "skipLibCheck": true,
     "paths": {
-      "ehwhat": ["./src/index.ts"]
+      "ehwhat": ["./src/index.ts"],
+      "ehwhat/duckdb": ["./src/duckdb.ts"]
     },
     "plugins": [
       {

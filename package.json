@@ -14,6 +14,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./duckdb": {
+      "types": "./dist/duckdb.d.ts",
+      "import": "./dist/duckdb.js"
     }
   },
   "engines": {
@@ -34,9 +38,16 @@
     "check": "pnpm run typecheck && pnpm run lint && pnpm run format:check && pnpm test && pnpm run playground:build"
   },
   "peerDependencies": {
+    "@duckdb/node-api": "^2.0.1-r.1",
     "effect": "~4.1.4"
   },
+  "peerDependenciesMeta": {
+    "@duckdb/node-api": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@duckdb/node-api": "2.0.1-r.1",
     "@effect/sql-pg": "4.1.6",
     "@effect/tsgo": "0.74.1",
     "@electric-sql/pglite": "0.5.17",

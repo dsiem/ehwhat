@@ -1,5 +1,7 @@
 import type { Column, ScalarOperator, SqlType } from "./ir.js";
+import { duckdbDecimalScale } from "./numeric.js";
 import type { Dialect } from "./planner-contracts.js";
+import { alignDuckDBDecimal } from "./sql-dialect.js";
 import * as Scalar from "./scalar.js";
 
 type Operator = ScalarOperator | "eq";
@@ -36,9 +38,24 @@ function binary(
     family,
     min: 2,
     max: 2,
-    render: ([left, right], dialect, resultType) => {
+    render: ([left = "", right = ""], dialect, resultType) => {
       if (dialect === "postgres")
         return `(${left} OPERATOR(pg_catalog.${symbol}) ${right})`;
+      if (dialect === "duckdb") {
+        if (symbol === "~~") return `(${left} LIKE ${right} ESCAPE '\\')`;
+        // DuckDB falls back to DOUBLE for some mixed-width DECIMAL remainders.
+        if (symbol === "%" && resultType === "numeric") {
+          return `(${alignDuckDBDecimal(left, right)} % ${alignDuckDBDecimal(right, left)})`;
+        }
+        if (symbol === "/" && resultType === "numeric") {
+          // decimal_division needs room for the denominator's scale plus
+          // the result scale, including when a SUM exposes 38-digit storage.
+          const zero = `CAST(0 AS DECIMAL(${duckdbDecimalScale},${duckdbDecimalScale}))`;
+          const numerator = `${left} + (${right} * ${zero})`;
+          return `system.main.decimal_division(${numerator}, ${right}, ${duckdbDecimalScale})`;
+        }
+        if (symbol === "/") return `(${left} // ${right})`;
+      }
       if (symbol === "/" && (resultType === "int4" || resultType === "int8")) {
         const quotient = `(${left} DIV ${right})`;
         return resultType === "int4" ? `CAST(${quotient} AS INT)` : quotient;
@@ -75,7 +92,7 @@ const policies = {
     min: 3,
     max: 3,
     render: ([value, lower, upper], dialect) =>
-      dialect === "spark"
+      dialect !== "postgres"
         ? `(${value} BETWEEN ${lower} AND ${upper})`
         : `((${value} OPERATOR(pg_catalog.>=) ${lower}) AND (${value} OPERATOR(pg_catalog.<=) ${upper}))`,
   },
@@ -86,7 +103,7 @@ const policies = {
     render: (values, dialect) => {
       if (values.length === 1) return `(${values[0]} IS NULL AND FALSE)`;
       const choices = values.slice(1).join(", ");
-      return dialect === "spark"
+      return dialect !== "postgres"
         ? `(${values[0]} IN (${choices}))`
         : `(${values[0]} OPERATOR(pg_catalog.=) ANY(ARRAY[${choices}]))`;
     },

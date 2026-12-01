@@ -20,16 +20,30 @@ export function numericKey(value: string): string {
   return `${text.startsWith("-") ? "-" : ""}${coefficient}e${power}`;
 }
 
-// Spark rounds excess scale on CAST. Check the normalized coefficient first
-// so binding a value cannot change its value or its fixture key.
-export function sparkDecimal(value: string): string | undefined {
+export const duckdbDecimalPrecision = 28;
+export const duckdbDecimalScale = 9;
+
+// Both engines round excess scale on CAST. Check the coefficient after
+// normalization so encoding preserves both the value and its fixture keys.
+export function encodeFixedDecimal(
+  value: string,
+  dialect: "duckdb" | "spark",
+): string | undefined {
   const key = numericKey(value);
   if (key === "0") return key;
-  const [coefficient, exponent] = key.split("e");
-  if (coefficient === undefined || exponent === undefined) return undefined;
-  const power = BigInt(exponent);
-  const digits = coefficient.startsWith("-")
-    ? coefficient.length - 1
-    : coefficient.length;
-  return power >= -18n && BigInt(digits) + power <= 20n ? key : undefined;
+  const exponentAt = key.indexOf("e");
+  if (exponentAt < 0) return undefined;
+  const sign = key.startsWith("-") ? "-" : "";
+  const digits = key.slice(sign.length, exponentAt);
+  const power = Number(key.slice(exponentAt + 1));
+  const point = digits.length + power;
+  const precision = dialect === "spark" ? 38 : duckdbDecimalPrecision;
+  const scale = dialect === "spark" ? 18 : duckdbDecimalScale;
+  if (power < -scale || point > precision - scale) return undefined;
+  if (dialect === "spark") return key;
+
+  // DuckDB can overflow on a scientific mantissa before applying its exponent.
+  if (point <= 0) return sign + "0." + "0".repeat(-point) + digits;
+  if (power >= 0) return sign + digits + "0".repeat(power);
+  return sign + digits.slice(0, point) + "." + digits.slice(point);
 }

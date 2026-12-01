@@ -6,7 +6,7 @@ Build a typed report over logical relations, then supply those relations with da
 
 Use Node.js 22.23.5 or later and pnpm 11.25.0. Run `pnpm install`, then
 `pnpm check` to type-check, lint, check formatting, run the embedded
-PostgreSQL tests, and build the playground.
+PostgreSQL and DuckDB tests, and build the playground.
 
 Type checking uses [Effect’s TypeScript language service](https://effect.website/docs/v4/getting-started/devtools)
 via `@effect/tsgo`. The library build emits ESM and declaration files to
@@ -180,6 +180,46 @@ console.log(
 
 Run `pnpm exec node --import tsx examples/run.ts` after the build above. To read `public.users` and `public.orders`, import `boundLeaderboard` from the example and pass it to `compute.plan`.
 
+## Run on DuckDB
+
+Install the native Node.js client with `pnpm add @duckdb/node-api@2.0.1-r.1`. Import `makeClient` from `ehwhat/duckdb` and select the DuckDB dialect on your compute target. This example opens an in-memory database and prints `[{ name: "Mei" }]`.
+
+```ts
+import { Effect } from "effect";
+import { Compute, Q, Scalar, duckdbCapabilities } from "ehwhat";
+import { makeClient } from "ehwhat/duckdb";
+
+const rows = await Effect.runPromise(
+  Effect.scoped(
+    Effect.gen(function* () {
+      const sql = yield* makeClient();
+      const compute = Compute.make(sql, {
+        database: "memory",
+        target: {
+          dialect: "duckdb",
+          id: "reports",
+          access: "read-only",
+          capabilities: duckdbCapabilities,
+          domains: [],
+        },
+      });
+      return yield* compute.run(
+        Q.values({ name: Scalar.text }, [{ name: "Mei" }]),
+      );
+    }),
+  ),
+);
+console.log(rows);
+```
+
+For a file, use `makeClient("reports.duckdb")` and set `database` to the catalog name returned by `SELECT current_database()` (normally `reports` for this filename). To query a table, map its domain to that database and use the schema and table name in `Q.source`, such as `["main", "orders"]`. For read-only file access, pass `{ access_mode: "READ_ONLY" }` as the second argument to `makeClient`. The Effect scope closes the database and releases the file.
+
+For an Effect service built with `Compute.layer`, use `Compute.Compute<"reports", "duckdb">` as its service type. Plans carry both the target ID and the dialect. DuckDB requires a binary database default collation for fixture keys and uses binary comparisons on physical text columns.
+
+DuckDB binds `Scalar.numeric` parameters and literals as `DECIMAL(28,9)`. Inputs must be finite and fit exactly within 19 integer and nine fractional digits. Numeric results decode to strings with the result column's scale. Decimal division returns nine fractional digits. Intermediate decimal calculations must fit DuckDB’s 38-digit precision limit. Physical `DECIMAL(p,s)` columns retain their declared scale, and inserts fail if a value would round. Integer division truncates toward zero.
+
+Run returning inserts outside an existing DuckDB transaction. Compute owns the transaction so it can roll back a failed decode or cardinality check. Use `compute.write` for inserts inside a caller-owned transaction.
+
 ## Run a query on Apache Spark SQL
 
 Use `Spark.make` with a Spark 4.x session. The executor receives a SQL statement and a map of named parameters and returns an Effect containing the result rows. For example, with an open session from the Databricks SQL driver for Node.js, pass the map as `namedParameters`. [Driver parameter binding](https://github.com/databricks/databricks-sql-nodejs/blob/main/CHANGELOG.md)
@@ -219,7 +259,7 @@ const rows = await Effect.runPromise(
 
 For a PySpark session, pass the statement and parameters to `spark.sql(statement, args=parameters)`. Return each result row as a dictionary. [Live integration test](test/spark-live.test.ts) · [SparkSession.sql](https://spark.apache.org/docs/4.0.2/api/python/reference/pyspark.sql/api/pyspark.sql.SparkSession.sql.html)
 
-`plan`, `planDynamic`, `run`, `execute`, and `exactlyOne` work with Spark reads. A read-write target also supports `write` for `INSERT INTO … SELECT`. Returning inserts, server-side prepared handles, and streaming are PostgreSQL-only. Spark uses its native decimal arithmetic. Numeric parameters and fixture values must fit `DECIMAL(38,18)` exactly. Bigints decode to JavaScript `bigint` and decimals decode to strings.
+`plan`, `planDynamic`, `run`, `execute`, and `exactlyOne` work with Spark reads. A read-write target also supports `write` for `INSERT INTO … SELECT`. PostgreSQL and DuckDB also support returning inserts, scoped prepared handles, and streaming. Spark uses its native decimal arithmetic. Numeric parameters and fixture values must fit `DECIMAL(38,18)` exactly. Bigints decode to JavaScript `bigint` and decimals decode to strings.
 
 For physical sources, the domain’s `database` names the Spark catalog. For example, `Q.source("sales", ["default", "orders"], fields)` reads `spark_catalog.default.orders` with the configuration above. Planning checks column types, nullability, and binary text collation against Spark catalog metadata. Use nullable descriptors for columns the catalog reports as nullable. Spark can verify declared keys on fixtures. Physical key declarations fail planning because the catalog cannot establish enforced uniqueness.
 
@@ -312,22 +352,22 @@ Pass column expressions, `Q.literal`, or `Q.param` as operands. SQL predicates c
 
 The planner checks binders, capabilities and source access, inspects the connected database, and generates parameterized SQL. Read `plan.sql` and `plan.explanation` to see the target, binding paths, parameters, capabilities, sources, keys, ordering and cardinality. A `PlanningError` includes the operator path that caused it.
 
-Each application service declares its compute role, as `ReportingCompute` does in the leaderboard example. The Layer preserves that target in the plan type, and its instance checks ownership at execution. Construct the compute with a PostgreSQL client or pool whose connections serve the configured database. The domain-to-database mapping is deployment configuration. Catalog validation observes the database name, table columns, types, nullability and declared keys. Each plan describes a physical table once and checks all declarations for that table against the observation. Physical text columns use the database's default collation so table and fixture comparisons agree. Replan after schema or deployment changes.
+Each application service declares its compute role, as `ReportingCompute` does in the leaderboard example. The Layer preserves that target in the plan type, and its instance checks ownership at execution. Construct the compute with a client whose connections serve the configured database. Targets default to PostgreSQL when the dialect is omitted. The domain-to-database mapping is deployment configuration. Catalog validation observes the database name, table columns, types, nullability and declared keys. Each plan describes a physical table once and checks all declarations for that table against the observation. PostgreSQL text columns must use the database's default collation. DuckDB targets use binary text comparisons for tables and fixtures. Replan after schema or deployment changes.
 
 When a query uses the same repeatable fixture-backed relation more than once in one provider scope, the planner emits one common table expression. This also applies when one join input uses the fixture directly and the other reaches it through a provider, in either join order. Physical scans execute at each use because database row policies can change the result of a scan. A limit with tied or unspecified ordering also makes its own choice at each use. The explanation records its definition and use paths. Named parameters encode once per execution. Custom literals and fixture codecs encode once per occurrence, even when a query object is reused.
 
-| Operation                                     | Behavior                                                                                                                                        |
-| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `compute.run(query, input?)`                  | Plans and executes a read. Pass the input object when the query declares parameters.                                                            |
-| `compute.execute(plan, input)`                | Returns decoded rows for a read or a returning insert. A returning insert decodes its rows before its transaction can commit.                   |
-| `compute.exactlyOne(plan, input)`             | Requires one result row. A returning insert rolls back if the count or decoder fails. Inside an existing transaction this uses a savepoint.     |
-| `compute.write(plan, input)`                  | Executes an insert without `RETURNING` and returns void. Row consumption methods reject this kind of plan before execution.                     |
-| `compute.stream(plan, input)`                 | Streams a read under the driver's resource scope.                                                                                               |
-| `compute.prepare(plan)`                       | Reserves a session for a scoped read handle. Calls on the handle are serialized. Scope exit deallocates the statement and releases the session. |
-| `Q.insertInto(target, input, returning?)`     | Constructs an insert over a read. Use `Q.provide` on the finished statement to supply logical relations.                                        |
-| `compute.plan(query, { singleDomain: true })` | Restricts the statement to one configured source-domain label. Inserts always apply this policy.                                                |
+| Operation                                     | Behavior                                                                                                                                          |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `compute.run(query, input?)`                  | Plans and executes a read. Pass the input object when the query declares parameters.                                                              |
+| `compute.execute(plan, input)`                | Returns decoded rows for a read or a returning insert. A returning insert decodes its rows before its transaction can commit.                     |
+| `compute.exactlyOne(plan, input)`             | Requires one result row. A returning insert rolls back if the count or decoder fails. PostgreSQL uses a savepoint inside an existing transaction. |
+| `compute.write(plan, input)`                  | Executes an insert without `RETURNING` and returns void. Row consumption methods reject this kind of plan before execution.                       |
+| `compute.stream(plan, input)`                 | Streams a read under the driver's resource scope.                                                                                                 |
+| `compute.prepare(plan)`                       | Reserves a session for a scoped read handle. Calls on the handle are serialized. Scope exit deallocates the statement and releases the session.   |
+| `Q.insertInto(target, input, returning?)`     | Constructs an insert over a read. Use `Q.provide` on the finished statement to supply logical relations.                                          |
+| `compute.plan(query, { singleDomain: true })` | Restricts the statement to one configured source-domain label. Inserts always apply this policy.                                                  |
 
-A prepared handle belongs to its reserved session. Preparing or using one inside the same client's active transaction fails with `SessionConflict`. Execute a read plan directly to use the transaction's connection. Using a handle after scope exit fails with `Closed`. For parameterized prepared calls, the runtime binds values to a quoting query on the reserved session before issuing PostgreSQL's `EXECUTE` command.
+A prepared handle belongs to its reserved session. Preparing or using one inside the same client's active transaction fails with `SessionConflict`. Execute a read plan directly to use the transaction's connection. Using a handle after scope exit fails with `Closed`. DuckDB binds parameters directly on the native prepared statement. For PostgreSQL prepared calls, the runtime binds values to a quoting query on the reserved session before issuing PostgreSQL's `EXECUTE` command.
 
 If the connection fails during commit, confirm the database outcome before retrying a write.
 
@@ -335,8 +375,8 @@ For an existing caller, pass the application service as the first argument to `C
 
 ## Design and verification
 
-The relational tree keeps each filter and limit at its place during provider substitution. Fixture values and tables share PostgreSQL's evaluation of nulls, equality, ordering and aggregation. Projection tracks field origins so the planner can answer a provider's uniqueness requirement using any visible alias. This avoids enumerating every composite key when relations are joined.
+The relational tree keeps each filter and limit at its place during provider substitution. Each database evaluates fixtures and tables using the same relational operations. Projection tracks field origins so the planner can answer a provider's uniqueness requirement using any visible alias. This avoids enumerating every composite key when relations are joined.
 
-The plan carries the statement kind and the owning compute instance. A PostgreSQL write with a result contract validates it inside the same transaction. A prepared handle owns a separate session for its lifetime, so the public API restricts it to reads outside the client's transactions. A PostgreSQL compute serves one database. A Spark compute addresses the catalogs configured for its source domains.
+The plan carries the statement kind and the owning compute instance. A PostgreSQL or DuckDB write with a result contract validates it inside the same transaction. A prepared handle owns a separate session for its lifetime, so the public API restricts it to reads outside the client's transactions. A PostgreSQL or DuckDB compute serves one database. A Spark compute addresses the catalogs configured for its source domains.
 
-From the project root, run `pnpm test` and `pnpm typecheck`. The suite uses embedded PostgreSQL and needs no running database or credentials.
+From the project root, run `pnpm test` and `pnpm typecheck`. The default suite runs embedded PostgreSQL and DuckDB locally.
