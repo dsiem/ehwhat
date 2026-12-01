@@ -1,0 +1,48 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2023"],
+    "types": ["node"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true,
+    "paths": {
+      "ehwhat": ["./src/index.ts"]
+    },
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        "allowedUnstableApis": [
+          "effect/sql",
+          "effect/reactivity/Reactivity",
+          "@effect/sql-pg/PgClient#makeCompiler"
+        ],
+        "overrides": [
+          {
+            "include": ["test/compute-types.ts", "test/types.ts"],
+            "options": {
+              "diagnosticSeverity": {
+                "floatingEffect": "off",
+                "missingEffectContext": "off"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "include": [
+    "src/**/*.ts",
+    "test/**/*.ts",
+    "examples/**/*.ts",
+    "support/**/*.ts"
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "name": "ehwhat",
+  "version": "0.1.0",
+  "description": "Typed relational queries, logical source providers and scoped Effect compute",
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "examples"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=22.23.5"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "quickstart": "pnpm run build && node --import tsx test/quickstart.ts",
+    "typecheck": "effect-tsgo tsc --noEmit && effect-tsgo tsc -p playground --noEmit",
+    "test": "pnpm run build && node --import tsx --test test/*.test.ts",
+    "prepack": "pnpm run build",
+    "playground": "vite --config playground/vite.config.ts",
+    "playground:build": "vite build --config playground/vite.config.ts",
+    "playground:test": "pnpm run playground:build && playwright test --config playground/playwright.config.ts",
+    "lint": "oxlint --deny-warnings .",
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check .",
+    "check": "pnpm run typecheck && pnpm run lint && pnpm run format:check && pnpm test && pnpm run playground:build"
+  },
+  "peerDependencies": {
+    "effect": "~4.1.4"
+  },
+  "devDependencies": {
+    "@effect/sql-pg": "4.1.6",
+    "@effect/tsgo": "0.74.1",
+    "@electric-sql/pglite": "0.5.17",
+    "@playwright/test": "1.65.1",
+    "@types/node": "22.20.7",
+    "effect": "4.1.6",
+    "oxfmt": "0.80.0",
+    "oxlint": "1.95.0",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2",
+    "vite": "8.3.8"
+  },
+  "packageManager": "pnpm@11.25.0"
+}

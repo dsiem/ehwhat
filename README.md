@@ -1,0 +1,297 @@
+# ehwhat
+
+Build a typed report over logical relations, then supply those relations with data sources.
+
+## Development
+
+Use Node.js 22.23.5 or later and pnpm 11.25.0. Run `pnpm install`, then
+`pnpm check` to type-check, lint, check formatting, run the embedded
+PostgreSQL tests, and build the playground.
+
+Type checking uses [Effect’s TypeScript language service](https://effect.website/docs/v4/getting-started/devtools)
+via `@effect/tsgo`. The library build emits ESM and declaration files to
+`dist/`. The project uses Oxlint, Oxfmt, and the Node.js test runner.
+
+To run the browser tests, install Chromium with `pnpm exec playwright install chromium`
+and run `pnpm playground:test`.
+
+## Run your first query
+
+Use `compute.run` to plan and execute a read in one Effect.
+
+```ts
+const users = Q.values({ name: Scalar.text }, [{ name: "Mei" }]);
+const readUsers = compute.run(users);
+```
+
+Yield `readUsers` inside `Effect.gen` to get the rows. If the query declares named parameters, pass their values in an object such as `compute.run(query, { limit: 5 })`.
+
+From the project root, install the dependencies and run the example on embedded PostgreSQL.
+
+```sh
+pnpm install
+pnpm quickstart
+```
+
+The example prints `[ { name: 'Mei' } ]`. [Quickstart source](test/quickstart.ts)
+
+`compute.run` plans the query each time the Effect runs. To inspect the SQL or reuse a plan across inputs, call `compute.plan` and `compute.execute` separately. [Plans and resources](#plans-and-resources)
+
+Build up from a parameterized read to providers, joins, prepared reads, and writes in the [step-by-step walkthrough](examples/walkthrough.md).
+
+## Try the interactive playground
+
+From the project root, start the playground and open the local URL printed by Vite.
+
+```sh
+pnpm playground
+```
+
+Change a row limit, switch between inline rows and a table, toggle the order filter in the tenant leaderboard, or count orders by tenant. Open **Inspect plan** to see the SQL, parameters, and source bindings. In **Plan and execute**, inspect the plan before running the query, then choose different limits to execute the same plan. PostgreSQL runs in a browser worker.
+
+To build the static site, run `pnpm playground:build`. Serve the contents of `playground/dist/` over HTTP.
+
+## Rank users by order count
+
+Who placed the most orders in the west tenant? Ravi has two west orders. Mei has one west order and one east order. If the report filters only the users, Mei ties Ravi and wins on her lower user ID. Filtering the orders before counting gives the correct ranking.
+
+```ts
+// { tenantId: "west", limit: 2 }
+[
+  { userId: 8, name: "Ravi", orderCount: 2n },
+  { userId: 2, name: "Mei", orderCount: 1n },
+];
+```
+
+The leaderboard counts whatever its `Orders` relation supplies. The tenant policy defines which orders count while it still has access to each record’s tenant:
+
+```ts
+const tenantId = Q.param("tenantId", Scalar.text);
+const ordersForTenant = Provider.bind(
+  Orders,
+  Q.where(Q.from(OrderRecords), (order) => Q.eq(order.tenant, tenantId)),
+);
+```
+
+The policy filters `Users` with the same parameter. The report can now group orders, join users and break ties by user ID regardless of where the records come from. [Leaderboard source](examples/leaderboard.ts)
+
+## Run the leaderboard
+
+From the project root, run the example on embedded PostgreSQL. It prints both rankings so you can see which order changed the winner. [Leaderboard test](test/leaderboard.test.ts)
+
+```sh
+pnpm install
+pnpm run build
+pnpm exec node --import tsx --test --test-name-pattern="the order provider" test/leaderboard.test.ts
+```
+
+## Supply your own relations
+
+Import the declaration values from the module that defines the report. The bare `leaderboard` needs `Users` and `Orders`. Supply both when your input already contains the users and orders to rank.
+
+```ts
+import { Provider, Q } from "ehwhat";
+import { leaderboard, Orders, Users } from "./leaderboard.js";
+
+const report = Q.provide(
+  leaderboard,
+  Provider.merge(
+    Provider.bind(
+      Users,
+      Q.values(Users.fields, [{ id: 8, name: "Ravi" }], [["id"]]),
+    ),
+    Provider.bind(Orders, Q.values(Orders.fields, [{ userId: 8 }])),
+  ),
+);
+// Q.Input<typeof report> requires only limit.
+```
+
+To reuse the same tenant policy across queries, supply its record sources once. This example maps them to tables in the `sales` schema. Physical field names must match the column names exactly. Use `Q.select` in a provider to rename columns.
+
+```ts
+import { Provider, Q } from "ehwhat";
+import {
+  leaderboard,
+  OrderRecords,
+  tenantPolicy,
+  UserRecords,
+} from "./leaderboard.js";
+
+const users = Q.source("commerce", ["sales", "users"], UserRecords.fields, [
+  ["id"],
+]);
+const orders = Q.source("commerce", ["sales", "orders"], OrderRecords.fields);
+const records = Provider.merge(
+  Provider.bind(UserRecords, Q.table(users)),
+  Provider.bind(OrderRecords, Q.table(orders)),
+);
+const tenantTables = Provider.provide(tenantPolicy, records);
+const query = Q.provide(leaderboard, tenantTables);
+// Q.Needs<typeof query> is never. Execution takes { tenantId, limit }.
+```
+
+`Provider.merge` puts independent bindings side by side. `Provider.provide(policy, records)` supplies dependencies inside the policy and exports the policy’s bindings. Here, any query that needs `Users` or `Orders` can use `tenantTables`. A query that also reads `OrderRecords` directly must supply that relation separately.
+
+## Run on your PostgreSQL database
+
+To run the fixture against your own PostgreSQL database, set `DATABASE_URL` to a database named `reports`. Save this file beside `examples/leaderboard.ts` as `run.ts`. The fixture supplies the rows in the SQL statement, so an empty database works.
+
+```ts
+import { PgClient } from "@effect/sql-pg";
+import { Config, Effect, Layer } from "effect";
+import { Compute, postgresCapabilities } from "ehwhat";
+import { fixtureLeaderboard, ReportingCompute } from "./leaderboard.js";
+
+const report = fixtureLeaderboard(
+  [
+    { id: 2, name: "Mei", tenant: "west" },
+    { id: 8, name: "Ravi", tenant: "west" },
+  ],
+  [
+    { userId: 2, tenant: "east" },
+    { userId: 2, tenant: "west" },
+    { userId: 8, tenant: "west" },
+    { userId: 8, tenant: "west" },
+  ],
+);
+
+const ReportingLive = Compute.layer(ReportingCompute, {
+  database: "reports",
+  target: {
+    id: "reports",
+    access: "read-only",
+    capabilities: postgresCapabilities,
+    domains: [{ domain: "commerce", database: "reports" }],
+  },
+}).pipe(
+  Layer.provide(PgClient.layerConfig({ url: Config.Redacted("DATABASE_URL") })),
+);
+
+const program = Effect.gen(function* () {
+  const compute = yield* ReportingCompute;
+  return yield* compute.run(report, { tenantId: "west", limit: 2 });
+});
+console.log(
+  await Effect.runPromise(program.pipe(Effect.provide(ReportingLive))),
+);
+```
+
+Run `pnpm exec node --import tsx examples/run.ts` after the build above. To read `public.users` and `public.orders`, import `boundLeaderboard` from the example and pass it to `compute.plan`.
+
+## Calculate a summary by region
+
+The following query keeps sales of one to ten units and returns the total value and price range for each region.
+
+```ts
+const sales = Q.values(
+  { region: Scalar.text, units: Scalar.int4, price: Scalar.int4 },
+  [
+    { region: "west", units: 2, price: 12 },
+    { region: "west", units: 1, price: 9 },
+  ],
+);
+const eligible = Q.where(sales, (s) =>
+  Q.between(s.units, Q.literal(Scalar.int4, 1), Q.literal(Scalar.int4, 10)),
+);
+const summary = Q.aggregate(
+  eligible,
+  (s) => ({ region: s.region }),
+  ({ key, rows }) => ({
+    region: key.region,
+    total: rows.sum((s) => Q.multiply(s.units, s.price)),
+    spread: Q.subtract(
+      rows.max((s) => s.price),
+      rows.min((s) => s.price),
+    ),
+  }),
+);
+// yield* compute.run(summary) → [{ region: "west", total: 33n, spread: 3 }]
+```
+
+The final callback chooses the output fields. Use `key` to project grouping expressions and a `rows` selector to build each aggregate argument. Pass `() => ({})` as the grouping callback for a global summary. It returns one row even when the input is empty. A keyed summary over empty input returns zero rows. Use `Q.where` on the summary to filter groups.
+
+| Aggregate                                  | Result                                                                        |
+| ------------------------------------------ | ----------------------------------------------------------------------------- |
+| `rows.count()` or `rows.count(selector)`   | A `bigint` counting all rows or all non-null selected values, respectively    |
+| `rows.sum(selector)`                       | A `bigint` for `int4` inputs, a decimal string for `int8` or `numeric` inputs |
+| `rows.avg(selector)`                       | A decimal string for any supported numeric input                              |
+| `rows.min(selector)`, `rows.max(selector)` | A value decoded with the input column's codec for text and numeric types      |
+
+Aggregates with a selector skip null inputs. When the selector yields no non-null values, `count(selector)` returns `0n` and the other value aggregates return `null`.
+
+## Outer joins and set operations
+
+`Q.leftJoin`, `Q.rightJoin` and `Q.fullJoin` take the same predicate and projection callbacks as `Q.innerJoin`. The predicate sees each input's original fields. In the projection, columns from a missing row are nullable, and `Q.isNull` can test them.
+
+```ts
+const directory = Q.leftJoin(
+  users,
+  teams,
+  (user, team) => Q.eq(user.teamId, team.id),
+  (user, team) => ({ user: user.name, team: team.name }),
+);
+const teamNames = Q.distinct(
+  Q.select(directory, (row) => ({ name: row.team })),
+);
+```
+
+`Q.distinct(query)` removes duplicate rows across all visible fields. `Q.union(left, right)` returns rows from either input, `Q.intersect(left, right)` returns rows present in both, and `Q.except(left, right)` returns left rows absent from the right. All three return distinct rows. PostgreSQL compares the stored values and treats nulls as equal for duplicate removal. Apply `Q.orderBy` to the result when order matters.
+
+Set operands must expose the same field names, SQL types and storage representations. Fields line up by name, so their declaration order can differ. `Q.union` also requires the same underlying codec for each pair of fields and admits null wherever either input admits it. `Q.intersect` and `Q.except` keep the left input's descriptors. Use `Q.select` to align names and `Q.reinterpret` to choose a shared codec when the stored values support it.
+
+## Scalar expressions
+
+| Operation                      | Constructors                                                                                                                                                                              |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Boolean logic                  | `Q.and`, `Q.or`, `Q.not`                                                                                                                                                                  |
+| Comparison                     | `Q.eq`, `Q.ne`, `Q.lt`, `Q.lte`, `Q.gt`, `Q.gte`                                                                                                                                          |
+| Range, membership, and pattern | `Q.between(value, low, high)` includes both endpoints. `Q.inList(value, choices)` tests membership. `Q.like(value, pattern)` accepts PostgreSQL text patterns with `%` and `_` wildcards. |
+| Arithmetic                     | `Q.add`, `Q.subtract`, `Q.multiply`, `Q.divide`, `Q.mod`                                                                                                                                  |
+
+Pass column expressions, `Q.literal`, or `Q.param` as operands. SQL predicates can evaluate to unknown, which decodes as `null`. Filters keep only true rows. An empty membership list yields false. Arithmetic accepts `int4`, `int8`, and `numeric` operands. Mixed operands use the wider SQL type. Integer division truncates toward zero.
+
+## Query and provider contracts
+
+- `Q.select`, `Q.where`, `Q.innerJoin`, `Q.groupCount`, `Q.orderBy` and `Q.take` construct inspectable syntax. Each callback runs once against symbolic columns. The join's projection names the result fields. Choose a single literal name for the count field. An empty grouping key produces a global count, including zero on empty input.
+- `Scalar.int4`, `Scalar.int8`, `Scalar.numeric`, `Scalar.text` and `Scalar.bool` describe SQL values. `Scalar.numeric` reads and writes exact decimal strings. `Scalar.nullable` admits SQL null. `Q.isNull` tests for null.
+- `Scalar.make(sqlType, schema)` adds an application codec. For `int8` the wire representation is decimal text, preserving the full signed 64-bit range. Parameter encoders and result decoders run in the caller's Effect context. Keep object-valued literals immutable when using custom codecs.
+- A custom scalar has its own storage representation. Reuse its declaration for provider fields, SQL equality and insert targets. Two codecs can explicitly declare the same representation with the third argument to `Scalar.make`. For example, a string refinement that preserves PostgreSQL text can pass `Scalar.text.representation`. Sharing a representation asserts that equal application values have compatible stored meanings. Use a provider projection to convert values that use a different encoding. To deliberately read the existing SQL value in a different representation, project `Q.reinterpret(row.field, destination)`. The SQL type must match and the destination must admit any source nulls. The expression leaves the stored value intact. Nullable descriptors retain their column's representation.
+- `Q.Input<typeof query>`, `Q.Row<typeof query>` and `Q.Needs<typeof query>` expose inferred contracts. Reuse a parameter declaration wherever its value is shared. The planner reports independent declarations with the same parameter name. If the query is chosen at runtime, supply the inputs and codec services needed by every possible branch.
+- Export a logical relation declaration and import that same value in its consumers and providers. For a dynamic display name, or when two modules use the same display name, give each declaration its own named `const id = Symbol("Users")` as the fourth argument to `Q.relation("Users", fields, keys, id)`. TypeScript requires a literal name or a unique symbol at declaration. If a caller later widens those types or chooses a provider at runtime, its input contract conservatively includes every possible binding.
+- Only reachable provider implementations introduce execution parameters, features and SQL.
+- Declare keys as lists of field names, such as `[["tenant", "id"]]`. Planning checks required key evidence through each substitution. The runtime checks fixture keys after encoding their rows. A key projected under two names can be witnessed by either name. Plan explanations list representative minimal keys. The planner can prove other requested combinations without enumerating every possible composite key.
+
+## Plans and resources
+
+`compute.plan(query)` requires `Q.Needs<typeof query>` to be `never`. If TypeScript cannot establish which relations a dynamically assembled query supplies, use `compute.planDynamic(query)`. Both methods run the same planner and return the same typed plan.
+
+The planner checks binders, capabilities and source access, inspects the connected database, and generates parameterized SQL. Read `plan.sql` and `plan.explanation` to see the target, binding paths, parameters, capabilities, sources, keys, ordering and cardinality. A `PlanningError` includes the operator path that caused it.
+
+Each application service declares its compute role, as `ReportingCompute` does in the leaderboard example. The Layer preserves that target in the plan type, and its instance checks ownership at execution. Construct the compute with a PostgreSQL client or pool whose connections serve the configured database. The domain-to-database mapping is deployment configuration. Catalog validation observes the database name, table columns, types, nullability and declared keys. Each plan describes a physical table once and checks all declarations for that table against the observation. Physical text columns use the database's default collation so table and fixture comparisons agree. Replan after schema or deployment changes.
+
+When a query uses the same repeatable fixture-backed relation more than once in one provider scope, the planner emits one common table expression. This also applies when one join input uses the fixture directly and the other reaches it through a provider, in either join order. Physical scans execute at each use because database row policies can change the result of a scan. A limit with tied or unspecified ordering also makes its own choice at each use. The explanation records its definition and use paths. Named parameters encode once per execution. Custom literals and fixture codecs encode once per occurrence, even when a query object is reused.
+
+| Operation                                     | Behavior                                                                                                                                        |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `compute.run(query, input?)`                  | Plans and executes a read. Pass the input object when the query declares parameters.                                                            |
+| `compute.execute(plan, input)`                | Returns decoded rows for a read or a returning insert. A returning insert decodes its rows before its transaction can commit.                   |
+| `compute.exactlyOne(plan, input)`             | Requires one result row. A returning insert rolls back if the count or decoder fails. Inside an existing transaction this uses a savepoint.     |
+| `compute.write(plan, input)`                  | Executes an insert without `RETURNING` and returns void. Row consumption methods reject this kind of plan before execution.                     |
+| `compute.stream(plan, input)`                 | Streams a read under the driver's resource scope.                                                                                               |
+| `compute.prepare(plan)`                       | Reserves a session for a scoped read handle. Calls on the handle are serialized. Scope exit deallocates the statement and releases the session. |
+| `Q.insertInto(target, input, returning?)`     | Constructs an insert over a read. Use `Q.provide` on the finished statement to supply logical relations.                                        |
+| `compute.plan(query, { singleDomain: true })` | Restricts the statement to one configured source-domain label. Inserts always apply this policy.                                                |
+
+A prepared handle belongs to its reserved session. Preparing or using one inside the same client's active transaction fails with `SessionConflict`. Execute a read plan directly to use the transaction's connection. Using a handle after scope exit fails with `Closed`. For parameterized prepared calls, the runtime binds values to a quoting query on the reserved session before issuing PostgreSQL's `EXECUTE` command.
+
+If the connection fails during commit, confirm the database outcome before retrying a write.
+
+For an existing caller, pass the application service as the first argument to `Compute.layer`, move inserts without a returning projection to `compute.write`, and rename the `atomic` planning option to `singleDomain`.
+
+## Design and verification
+
+The relational tree keeps each filter and limit at its place during provider substitution. Fixture values and tables share PostgreSQL's evaluation of nulls, equality, ordering and aggregation. Projection tracks field origins so the planner can answer a provider's uniqueness requirement using any visible alias. This avoids enumerating every composite key when relations are joined.
+
+The plan carries the statement kind and the owning compute instance. A write with a result contract validates it inside the same transaction. A prepared handle owns a separate session for its lifetime, so the public API restricts it to reads outside the client's transactions. The implementation targets one PostgreSQL database per compute.
+
+From the project root, run `pnpm test` and `pnpm typecheck`. The suite uses embedded PostgreSQL and needs no running database or credentials.

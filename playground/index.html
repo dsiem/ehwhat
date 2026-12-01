@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f6f6f0" />
+    <title>Query playground · ehwhat</title>
+  </head>
+  <body>
+    <header class="masthead">
+      <div class="brand">
+        <i class="brand-symbol" aria-hidden="true"><b></b><b></b><b></b></i
+        >ehwhat
+      </div>
+      <span class="product">Playground</span>
+      <span id="runtime" role="status">Starting PostgreSQL…</span>
+    </header>
+    <div class="shell">
+      <aside>
+        <nav aria-label="Lessons">
+          <h2>Lessons</h2>
+          <a href="#read"
+            ><span class="nav-glyph" aria-hidden="true">›_</span>Run a query</a
+          >
+          <a href="#plan"
+            ><span class="nav-glyph" aria-hidden="true">▷</span>Plan and
+            execute</a
+          >
+          <a href="#source"
+            ><span class="nav-glyph" aria-hidden="true">⇄</span>Swap a source</a
+          >
+          <a href="#tenant"
+            ><span class="nav-glyph" aria-hidden="true">⑂</span>Find the tenant
+            bug</a
+          >
+          <a href="#aggregate"
+            ><span class="nav-glyph" aria-hidden="true">∑</span>Count orders by
+            tenant</a
+          >
+        </nav>
+      </aside>
+      <main>
+        <h1 id="lesson-title">Run a query</h1>
+        <p id="intro"></p>
+        <fieldset id="controls">
+          <legend id="control-label"></legend>
+          <div id="options"></div>
+        </fieldset>
+        <div class="workbench">
+          <section class="code-pane" aria-labelledby="code-title">
+            <div class="pane-heading">
+              <h2 id="code-title">Query</h2>
+              <span>TypeScript</span>
+            </div>
+            <pre tabindex="0"><code id="code"></code></pre>
+          </section>
+          <section class="result-pane" aria-labelledby="results-title">
+            <div class="pane-heading">
+              <h2 id="results-title">Result</h2>
+              <span id="row-count" role="status"></span>
+            </div>
+            <div id="results"></div>
+            <p id="observation"></p>
+          </section>
+        </div>
+        <details id="inspector">
+          <summary>
+            <span aria-hidden="true" class="disclosure">›</span> Inspect plan
+          </summary>
+          <div class="plan-body">
+            <dl id="metadata"></dl>
+            <h3>Generated SQL</h3>
+            <pre tabindex="0" id="sql"></pre>
+          </div>
+        </details>
+        <footer><a id="next"></a></footer>
+      </main>
+    </div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
