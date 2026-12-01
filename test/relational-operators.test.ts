@@ -17,6 +17,17 @@ const ids = (...values: number[]) =>
     values.map((id) => ({ id })),
   );
 
+test("SQL fields exclude symbol metadata on fixtures, declarations, and tables", () => {
+  const metadata = Symbol("metadata");
+  const shape = { id: Scalar.int4, [metadata]: Scalar.text };
+  const rows = Q.values(shape, [{ id: 1, [metadata]: "note" }]);
+  const logical = Q.relation("Rows", shape);
+  const physical = Q.source("db", ["public", "rows"], shape);
+  for (const fields of [rows.fields, logical.fields, physical.fields]) {
+    assert.deepEqual(Reflect.ownKeys(fields), ["id"]);
+  }
+});
+
 test("outer joins preserve unmatched rows, apply operand filters first, and pad computed columns", async () => {
   const left = ids(1, 2, 4);
   const numberAsText = Scalar.make("text", Schema.FiniteFromString);

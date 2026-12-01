@@ -33,17 +33,6 @@ export function checkKeys(keys: Keys, fields: Fields, path: Path): void {
   }
 }
 
-export function descriptorAccepts(
-  expected: Column,
-  actual: Pick<Column, "sqlType" | "nullable" | "representation">,
-): boolean {
-  return (
-    expected.sqlType === actual.sqlType &&
-    expected.representation === actual.representation &&
-    (expected.nullable || !actual.nullable)
-  );
-}
-
 // Each request maps available input fields to the output names that can witness
 // uniqueness. A projection can thus expose any alias requested by its consumer.
 export type KeyEvidence = (aliases: ReadonlyMap<string, string>) => Keys;

@@ -186,7 +186,7 @@ test("interruption deallocates the prepared statement and releases its connectio
           [{ n: 1 }],
         );
         const cursors = yield* sql.unsafe<{ count: number }>(
-          "SELECT count(*)::int4 AS count FROM pg_cursors WHERE name = 'query_rows'",
+          "SELECT count(*)::int4 AS count FROM pg_catalog.pg_cursors WHERE name <> ''",
         );
         assert.equal(cursors[0]?.count, 0);
       }),
@@ -473,6 +473,42 @@ test("a prepared handle rejects use inside another session's transaction", async
             failure.reason === "SessionConflict",
         );
         assert.deepEqual(yield* handle.execute({}), [{ id: 42 }]);
+      }),
+    ),
+  );
+});
+
+test("inserts use defaults for omitted columns and accept an int8 limit", async () => {
+  await run(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { sql, config } = yield* setup;
+        const writer = Compute.make(sql, {
+          ...config,
+          target: {
+            ...config.target,
+            access: "read-write",
+            domains: [{ domain: "local", database: config.database }],
+          },
+        });
+        yield* sql.unsafe(
+          "CREATE TABLE totals (id int4 NOT NULL, label text NOT NULL DEFAULT 'generated')",
+        );
+        const target = Q.source("local", ["public", "totals"], {
+          id: Scalar.int4,
+          label: Scalar.text,
+        });
+        const rows = Q.values({ id: Scalar.int4 }, [{ id: 2 }, { id: 1 }]);
+        const input = Q.take(
+          Q.orderBy(rows, (row) => [Q.asc(row.id)]),
+          Q.param("limit", Scalar.int8),
+        );
+        const plan = yield* writer.plan(
+          Q.insertInto(target, input, (row) => row),
+        );
+        assert.deepEqual(yield* writer.execute(plan, { limit: 1n }), [
+          { id: 1, label: "generated" },
+        ]);
       }),
     ),
   );

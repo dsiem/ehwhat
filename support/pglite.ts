@@ -1,5 +1,5 @@
 import type { Compiler } from "effect/sql/Statement";
-import { PGlite } from "@electric-sql/pglite";
+import { messages, PGlite } from "@electric-sql/pglite";
 import { Effect, Option, Semaphore, Stream } from "effect";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -35,6 +35,7 @@ export const makePGliteDatabase = (compiler: Compiler) =>
         catch: queryError,
       });
     const command = (text: string) => execute(text, [], undefined);
+    let cursorId = 0;
     const connection: Connection = {
       execute,
       executeUnprepared: execute,
@@ -46,16 +47,35 @@ export const makePGliteDatabase = (compiler: Compiler) =>
       executeStream: (text, params, transform) =>
         Stream.unwrap(
           Effect.gen(function* () {
-            yield* Effect.acquireRelease(command("BEGIN"), () =>
-              command("ROLLBACK").pipe(Effect.orDie),
-            );
-            yield* execute(
-              `DECLARE query_rows NO SCROLL CURSOR FOR ${text}`,
+            // Either the statement or its caller already holds the session lease.
+            const ownsTransaction = !db.isInTransaction();
+            const cursor = `query_rows_${++cursorId}`;
+            const declare = execute(
+              `DECLARE ${cursor} NO SCROLL CURSOR FOR ${text}`,
               params,
               undefined,
             );
+            if (ownsTransaction) {
+              yield* Effect.acquireRelease(command("BEGIN"), () =>
+                command("ROLLBACK").pipe(Effect.orDie),
+              );
+              yield* declare;
+            } else {
+              yield* Effect.acquireRelease(declare, () =>
+                command(`CLOSE ${cursor}`).pipe(
+                  Effect.catch((error) => {
+                    const cause = error.reason.cause;
+                    // A failed fetch leaves cursor cleanup to the caller's rollback.
+                    return cause instanceof messages.DatabaseError &&
+                      cause.code === "25P02"
+                      ? Effect.void
+                      : Effect.die(error);
+                  }),
+                ),
+              );
+            }
             return Stream.paginate(0, () =>
-              command("FETCH FORWARD 1 FROM query_rows").pipe(
+              command(`FETCH FORWARD 1 FROM ${cursor}`).pipe(
                 Effect.map(
                   (rows) =>
                     [

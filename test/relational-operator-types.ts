@@ -7,6 +7,20 @@ type Equal<A, B> =
     : false;
 type Assert<T extends true> = T;
 
+const metadata = Symbol("metadata");
+const shape = { id: Scalar.int4, [metadata]: Scalar.text };
+const fixtures = Q.values(shape, [{ id: 1 }, { id: 2, [metadata]: "note" }]);
+const declared = Q.relation("Rows", shape);
+const stored = Q.source("db", ["public", "rows"], shape);
+const fromDeclaration = Q.from(declared);
+const fromTable = Q.table(stored);
+type NamedRow = { readonly id: number };
+export type NamedFields = [
+  Assert<Equal<Q.Row<typeof fixtures>, NamedRow>>,
+  Assert<Equal<Q.Row<typeof fromDeclaration>, NamedRow>>,
+  Assert<Equal<Q.Row<typeof fromTable>, NamedRow>>,
+];
+
 export function joinedReport(
   codec: Schema.Codec<number, string, "read-code", "write-code">,
 ) {

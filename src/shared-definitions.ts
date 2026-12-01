@@ -1,6 +1,6 @@
 import type { RelNode } from "./ir.js";
 import type { DefinitionOrigin, Path } from "./planner-contracts.js";
-import { stored, type Select } from "./postgres-sql.js";
+import { stored, type Select } from "./sql-select.js";
 
 type Build = () => Select;
 

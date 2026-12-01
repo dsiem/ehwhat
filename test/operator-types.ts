@@ -1,6 +1,5 @@
 import { Schema } from "effect";
-import * as Q from "../src/query.js";
-import * as Scalar from "../src/scalar.js";
+import { Q, Scalar } from "ehwhat";
 
 type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
@@ -190,6 +189,18 @@ export function incompatibleUnions(flag: boolean) {
   const mixedParam = Q.param("mixed", flag ? Scalar.int4 : Scalar.int8);
   // @ts-expect-error A descriptor union also requires every SQL-type pairing to agree.
   Q.eq(mixedParam, one);
+  // @ts-expect-error Reinterpretation requires one SQL type across all possible inputs.
+  Q.reinterpret(mixed, Scalar.int4);
+  const descriptor = flag ? Scalar.text : refined;
+  Q.literal(descriptor, "hello");
+  // @ts-expect-error Every possible descriptor must accept the value.
+  Q.literal(descriptor, "other");
+  // @ts-expect-error A fixture field has the same encoding contract as a literal.
+  Q.values({ label: descriptor }, [{ label: "other" }]);
+  const read = Q.select(rows, () => ({ label: Q.param("label", descriptor) }));
+  const valid: Q.Input<typeof read> = { label: "hello" };
+  // @ts-expect-error The parameter may use the narrower codec.
+  const invalid: Q.Input<typeof read> = { label: "other" };
   const mixedRep = flag ? one : Q.literal(customNumber, 1);
   // @ts-expect-error Every possible representation pairing must agree.
   Q.lte(mixedRep, one);
@@ -207,6 +218,7 @@ export function incompatibleUnions(flag: boolean) {
   Q.eq(canonical, one);
   Q.between(canonical, one, nil);
   Q.inList(canonical, [one, nil]);
+  return { valid, invalid };
 }
 const refined = Scalar.make("text", Schema.Literal("hello"), "text");
 Q.eq(Q.literal(refined, "hello"), text);

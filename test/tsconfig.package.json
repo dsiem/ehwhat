@@ -5,5 +5,5 @@
     "skipLibCheck": false,
     "noEmit": true
   },
-  "include": ["relational-operator-types.ts", "compute-types.ts"]
+  "include": ["*types.ts"]
 }

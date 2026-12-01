@@ -1,6 +1,61 @@
 import type { Schema } from "effect";
-import type { Column, Fields, JoinKind, SetOperator } from "./ir.js";
+import type {
+  Column,
+  ColumnStorage,
+  ColumnValue,
+  Fields,
+  JoinKind,
+  SetOperator,
+  StorageMismatch,
+} from "./ir.js";
+import { sameStorage } from "./ir.js";
 import * as Scalar from "./scalar.js";
+
+type CompatibleColumn<C extends Column> = Column & {
+  readonly sqlType: C["sqlType"];
+  readonly representation: C["representation"];
+  readonly nullable: C["nullable"] extends false ? false : boolean;
+  readonly schema: Column["schema"] & { readonly Type: ColumnValue<C> };
+};
+export type CompatibleFields<F extends Fields> = {
+  readonly [K in keyof F]: CompatibleColumn<F[K]>;
+};
+
+export function descriptorAccepts(
+  expected: ColumnStorage,
+  actual: ColumnStorage,
+): boolean {
+  return (
+    sameStorage(expected, actual) && (expected.nullable || !actual.nullable)
+  );
+}
+
+type SqlFields<F extends Fields> = {
+  [K in keyof F as K extends string | number ? `${K}` : never]: F[K];
+};
+type InsertColumnMismatch<Target, Input> = Target extends Column
+  ? [Input] extends [CompatibleColumn<Target>]
+    ? never
+    : true
+  : true;
+type InsertShapeMismatch<
+  Target extends Fields,
+  Input extends Fields,
+> = {} extends Input
+  ? true
+  : {
+      [K in keyof Input]-?: K extends keyof Target
+        ? InsertColumnMismatch<Target[K], Exclude<Input[K], undefined>>
+        : true;
+    }[keyof Input];
+export type InsertMismatch<
+  Target extends Fields,
+  Input extends Fields,
+> = Target extends unknown
+  ? Input extends unknown
+    ? InsertShapeMismatch<SqlFields<Target>, SqlFields<Input>>
+    : never
+  : never;
 
 export type NullableField<C extends Column> = C extends {
   readonly nullable: true;
@@ -60,6 +115,39 @@ export function joinProjectionFields(
   ] as const;
 }
 
+type SetColumnMismatch<
+  Op extends SetOperator,
+  L extends Column,
+  R extends Column,
+> = L extends unknown
+  ? R extends unknown
+    ? | StorageMismatch<L, R>
+      | (Op extends "union"
+          ? [NonNullable<ColumnValue<L>>, NonNullable<ColumnValue<R>>] extends [
+              NonNullable<ColumnValue<R>>,
+              NonNullable<ColumnValue<L>>,
+            ]
+            ? never
+            : true
+          : never)
+    : never
+  : never;
+
+// Every possible pair of query shapes must have the same named columns.
+export type SetMismatch<
+  Op extends SetOperator,
+  L extends Fields,
+  R extends Fields,
+> = L extends unknown
+  ? R extends unknown
+    ? | Exclude<keyof L, keyof R>
+      | Exclude<keyof R, keyof L>
+      | {
+          [K in keyof L & keyof R]: SetColumnMismatch<Op, L[K], R[K]>;
+        }[keyof L & keyof R]
+    : never
+  : never;
+
 export function validateSetOperands(
   operator: SetOperator,
   left: Fields,
@@ -70,10 +158,7 @@ export function validateSetOperands(
     if (!Object.hasOwn(right, field) || !rhs) {
       return `Right operand of ${operator} is missing field ${JSON.stringify(field)}`;
     }
-    if (
-      lhs.sqlType !== rhs.sqlType ||
-      lhs.representation !== rhs.representation
-    ) {
+    if (!sameStorage(lhs, rhs)) {
       return `Field ${JSON.stringify(field)} has incompatible storage types or representations for ${operator}`;
     }
     if (

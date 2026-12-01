@@ -1,6 +1,6 @@
 # ehwhat
 
-Build a typed report over logical relations, then supply those relations with data sources.
+Build a typed report over logical relations, then supply those relations with data sources and run it on PostgreSQL, DuckDB, or Apache Spark SQL.
 
 ## Development
 
@@ -320,7 +320,7 @@ const teamNames = Q.distinct(
 );
 ```
 
-`Q.distinct(query)` removes duplicate rows across all visible fields. `Q.union(left, right)` returns rows from either input, `Q.intersect(left, right)` returns rows present in both, and `Q.except(left, right)` returns left rows absent from the right. All three return distinct rows. PostgreSQL compares the stored values and treats nulls as equal for duplicate removal. Apply `Q.orderBy` to the result when order matters.
+`Q.distinct(query)` removes duplicate rows across all visible fields. `Q.union(left, right)` returns rows from either input, `Q.intersect(left, right)` returns rows present in both, and `Q.except(left, right)` returns left rows absent from the right. All three return distinct rows. All three engines compare stored values and treat nulls as equal for duplicate removal. Apply `Q.orderBy` to the result when order matters.
 
 Set operands must expose the same field names, SQL types and storage representations. Fields line up by name, so their declaration order can differ. `Q.union` also requires the same underlying codec for each pair of fields and admits null wherever either input admits it. `Q.intersect` and `Q.except` keep the left input's descriptors. Use `Q.select` to align names and `Q.reinterpret` to choose a shared codec when the stored values support it.
 
@@ -330,10 +330,12 @@ Set operands must expose the same field names, SQL types and storage representat
 | ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Boolean logic                  | `Q.and`, `Q.or`, `Q.not`                                                                                                                                                                  |
 | Comparison                     | `Q.eq`, `Q.ne`, `Q.lt`, `Q.lte`, `Q.gt`, `Q.gte`                                                                                                                                          |
-| Range, membership, and pattern | `Q.between(value, low, high)` includes both endpoints. `Q.inList(value, choices)` tests membership. `Q.like(value, pattern)` accepts PostgreSQL text patterns with `%` and `_` wildcards. |
+| Range, membership, and pattern | `Q.between(value, low, high)` includes both endpoints. `Q.inList(value, choices)` tests membership. `Q.like(value, pattern)` accepts SQL text patterns with `%` and `_` wildcards. |
 | Arithmetic                     | `Q.add`, `Q.subtract`, `Q.multiply`, `Q.divide`, `Q.mod`                                                                                                                                  |
 
 Pass column expressions, `Q.literal`, or `Q.param` as operands. SQL predicates can evaluate to unknown, which decodes as `null`. Filters keep only true rows. An empty membership list yields false. Arithmetic accepts `int4`, `int8`, and `numeric` operands. Mixed operands use the wider SQL type. Integer division truncates toward zero.
+
+`Q.take` accepts a non-nullable expression with the canonical `int4` or `int8` representation. For a 64-bit row limit, use `Q.param("limit", Scalar.int8)` and pass a value such as `{ limit: 5n }`. Spark limits must fit a signed 32-bit integer.
 
 ## Query and provider contracts
 
@@ -344,13 +346,15 @@ Pass column expressions, `Q.literal`, or `Q.param` as operands. SQL predicates c
 - `Q.Input<typeof query>`, `Q.Row<typeof query>` and `Q.Needs<typeof query>` expose inferred contracts. Reuse a parameter declaration wherever its value is shared. The planner reports independent declarations with the same parameter name. If the query is chosen at runtime, supply the inputs and codec services needed by every possible branch.
 - Export a logical relation declaration and import that same value in its consumers and providers. For a dynamic display name, or when two modules use the same display name, give each declaration its own named `const id = Symbol("Users")` as the fourth argument to `Q.relation("Users", fields, keys, id)`. TypeScript requires a literal name or a unique symbol at declaration. If a caller later widens those types or chooses a provider at runtime, its input contract conservatively includes every possible binding.
 - Only reachable provider implementations introduce execution parameters, features and SQL.
+- Field declarations and projections use their own enumerable string keys as SQL column names. The query ignores symbol-keyed metadata when inferring and decoding rows.
+- When a scalar descriptor is chosen at runtime, its literal, fixture, or parameter input must satisfy every possible codec. Narrow the descriptor first to use a value accepted by only one codec.
 - Declare keys as lists of field names, such as `[["tenant", "id"]]`. Planning checks required key evidence through each substitution. The runtime checks fixture keys after encoding their rows. A key projected under two names can be witnessed by either name. Plan explanations list representative minimal keys. The planner can prove other requested combinations without enumerating every possible composite key.
 
 ## Plans and resources
 
 `compute.plan(query)` requires `Q.Needs<typeof query>` to be `never`. If TypeScript cannot establish which relations a dynamically assembled query supplies, use `compute.planDynamic(query)`. Both methods run the same planner and return the same typed plan.
 
-The planner checks binders, capabilities and source access, inspects the connected database, and generates parameterized SQL. Read `plan.sql` and `plan.explanation` to see the target, binding paths, parameters, capabilities, sources, keys, ordering and cardinality. A `PlanningError` includes the operator path that caused it.
+The planner checks binders, capabilities and source access, then generates parameterized SQL. The compute validates the plan’s physical source declarations against its engine’s catalog. Read `plan.sql` and `plan.explanation` to see the target, binding paths, parameters, capabilities, sources, keys, ordering and cardinality. A `PlanningError` includes the operator path that caused it.
 
 Each application service declares its compute role, as `ReportingCompute` does in the leaderboard example. The Layer preserves that target in the plan type, and its instance checks ownership at execution. Construct the compute with a client whose connections serve the configured database. Targets default to PostgreSQL when the dialect is omitted. The domain-to-database mapping is deployment configuration. Catalog validation observes the database name, table columns, types, nullability and declared keys. Each plan describes a physical table once and checks all declarations for that table against the observation. PostgreSQL text columns must use the database's default collation. DuckDB targets use binary text comparisons for tables and fixtures. Replan after schema or deployment changes.
 
@@ -369,6 +373,8 @@ When a query uses the same repeatable fixture-backed relation more than once in 
 
 A prepared handle belongs to its reserved session. Preparing or using one inside the same client's active transaction fails with `SessionConflict`. Execute a read plan directly to use the transaction's connection. Using a handle after scope exit fails with `Closed`. DuckDB binds parameters directly on the native prepared statement. For PostgreSQL prepared calls, the runtime binds values to a quoting query on the reserved session before issuing PostgreSQL's `EXECUTE` command.
 
+An insert takes one or more fields from the target declaration. Each input field must match the target column's storage representation and satisfy its nullability. The database applies its defaults and constraints to omitted columns. On PostgreSQL and DuckDB, the returning projection can read the inserted values.
+
 If the connection fails during commit, confirm the database outcome before retrying a write.
 
 For an existing caller, pass the application service as the first argument to `Compute.layer`, move inserts without a returning projection to `compute.write`, and rename the `atomic` planning option to `singleDomain`.
@@ -376,6 +382,8 @@ For an existing caller, pass the application service as the first argument to `C
 ## Design and verification
 
 The relational tree keeps each filter and limit at its place during provider substitution. Each database evaluates fixtures and tables using the same relational operations. Projection tracks field origins so the planner can answer a provider's uniqueness requirement using any visible alias. This avoids enumerating every composite key when relations are joined.
+
+The shared planner resolves bindings and derives keys, ordering, and cardinality. The SELECT renderer decides which operators can share a query block. For example, a filter applied after a limit needs an outer query so it sees only the selected rows. Each dialect supplies its SQL type names, parameter markers, and arithmetic rules.
 
 The plan carries the statement kind and the owning compute instance. A PostgreSQL or DuckDB write with a result contract validates it inside the same transaction. A prepared handle owns a separate session for its lifetime, so the public API restricts it to reads outside the client's transactions. A PostgreSQL or DuckDB compute serves one database. A Spark compute addresses the catalogs configured for its source domains.
 

@@ -192,6 +192,15 @@ test("catalog evidence comes from the connected database", async () => {
       Effect.gen(function* () {
         const { sql } = yield* makeDatabase;
         const compute = Compute.make(sql, config);
+        yield* sql.unsafe("CREATE TABLE empty_tuple ()");
+        yield* sql.unsafe("INSERT INTO empty_tuple DEFAULT VALUES");
+        const unit = Q.source("commerce", ["public", "empty_tuple"], {});
+        assert.deepEqual(yield* compute.run(Q.table(unit)), [{}]);
+        const missingTable = Q.source("commerce", ["public", "absent"], {});
+        assert.equal(
+          (yield* Effect.flip(compute.plan(Q.table(missingTable))))._tag,
+          "CatalogError",
+        );
         yield* sql.unsafe(
           "CREATE TABLE records (id int4 NOT NULL, pending text, UNIQUE (id, pending))",
         );

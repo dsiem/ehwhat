@@ -1,11 +1,16 @@
-import type { Column, ScalarOperator, SqlType } from "./ir.js";
+import {
+  sameStorage,
+  type Column,
+  type ColumnStorage,
+  type ScalarOperator,
+  type SqlType,
+} from "./ir.js";
 import { duckdbDecimalScale } from "./numeric.js";
 import type { Dialect } from "./planner-contracts.js";
 import { alignDuckDBDecimal } from "./sql-dialect.js";
 import * as Scalar from "./scalar.js";
 
 type Operator = ScalarOperator | "eq";
-type Storage = Pick<Column, "sqlType" | "representation" | "nullable">;
 type Family = "boolean" | "comparison" | "text" | "numeric";
 interface Policy {
   readonly family: Family;
@@ -143,7 +148,7 @@ type Promoted<
       : B extends "int8"
         ? "int8"
         : "int4";
-type NumericStorage = Storage & { readonly sqlType: NumericType };
+type NumericStorage = ColumnStorage & { readonly sqlType: NumericType };
 export type NumericResult<
   A extends NumericStorage,
   B extends NumericStorage,
@@ -151,7 +156,9 @@ export type NumericResult<
   ? (typeof nullableColumns)[Promoted<A["sqlType"], B["sqlType"]>]
   : (typeof numericColumns)[Promoted<A["sqlType"], B["sqlType"]>];
 
-export function isCanonicalNumeric(column: Storage): column is NumericStorage {
+export function isCanonicalNumeric(
+  column: ColumnStorage,
+): column is NumericStorage {
   return (
     column.sqlType === column.representation &&
     Object.hasOwn(numericColumns, column.sqlType)
@@ -168,7 +175,7 @@ export const averageColumn = nullableColumns.numeric;
 
 export function operatorIssue(
   operator: Operator,
-  operands: readonly Storage[],
+  operands: readonly ColumnStorage[],
 ): string | undefined {
   if (!Object.hasOwn(policies, operator)) return "Unknown scalar operator";
   const policy = policies[operator];
@@ -190,11 +197,7 @@ export function operatorIssue(
         ? undefined
         : `${operator} requires the SQL text representation`;
     case "comparison":
-      return operands.every(
-        (c) =>
-          c.sqlType === first.sqlType &&
-          c.representation === first.representation,
-      )
+      return operands.every((operand) => sameStorage(first, operand))
         ? undefined
         : `${operator} requires a shared SQL type and storage representation`;
     case "numeric":
@@ -206,7 +209,7 @@ export function operatorIssue(
 
 export function operatorOutput(
   operator: Operator,
-  operands: readonly Storage[],
+  operands: readonly ColumnStorage[],
 ): Column {
   const nullable =
     !(operator === "inList" && operands.length === 1) &&

@@ -5,9 +5,7 @@ import type {
   leaderboard,
   tenantLeaderboard,
 } from "../examples/leaderboard.js";
-import * as Compute from "../src/compute.js";
-import * as Q from "../src/query.js";
-import * as Scalar from "../src/scalar.js";
+import { Compute, Q, Scalar } from "ehwhat";
 
 type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
@@ -248,7 +246,7 @@ export function invalidPrograms() {
   Q.eq(Q.param("user", userId), Q.param("order", orderId));
   // @ts-expect-error group output names must be distinct
   Q.groupCount(Q.from(Users), (u) => ({ count: u.id }), "count");
-  // @ts-expect-error LIMIT accepts a non-nullable int4 expression
+  // @ts-expect-error LIMIT requires a non-nullable canonical integer
   Q.take(Q.from(Users), Q.param("limit", Scalar.nullable(Scalar.int4)));
   // @ts-expect-error only reads can serve as source providers
   Q.bind(Users, write);
@@ -261,6 +259,70 @@ export function invalidPrograms() {
   Q.bind(Users, Q.values({ id: Scalar.int4 }, []));
   return { incomplete, counterfeit };
 }
+
+export function insertContracts(choose: boolean) {
+  const target = Q.source("app", ["public", "users"], Users.fields);
+  const fixture = Q.values(Users.fields, []);
+  const ids = Q.select(fixture, () => ({ id: Q.param("id", Scalar.int4) }));
+  const names = Q.select(fixture, () => ({
+    name: Q.param("name", Scalar.text),
+  }));
+  const input = choose ? ids : names;
+  const command = Q.insertInto(target, input);
+  const limited = Q.take(input, Q.param("limit", Scalar.int8));
+  const returning = Q.insertInto(target, limited, (row) => row);
+
+  const extra = Q.values({ ...Users.fields, other: Scalar.text }, []);
+  const missing = Q.values({}, []);
+  const nullable = Q.values({ id: Scalar.nullable(Scalar.int4) }, []);
+  const differentType = Q.values({ id: Scalar.int8 }, []);
+  const differentRepresentation = Q.values(
+    { id: Scalar.make("int4", Schema.Int) },
+    [],
+  );
+  const otherTarget = Q.source("app", ["public", "other"], {
+    id: Scalar.int8,
+  });
+  // @ts-expect-error An input field must exist in the target.
+  Q.insertInto(target, extra);
+  // @ts-expect-error Every possible input must supply at least one field.
+  Q.insertInto(target, choose ? ids : missing);
+  // @ts-expect-error An input field cannot write SQL null to a required target field.
+  Q.insertInto(target, nullable);
+  // @ts-expect-error Every possible input must use the target's SQL type.
+  Q.insertInto(target, choose ? ids : differentType, (row) => row);
+  // @ts-expect-error Every possible target must accept the input.
+  Q.insertInto(choose ? target : otherTarget, ids);
+  // @ts-expect-error An input field must use the same storage representation.
+  Q.insertInto(target, differentRepresentation);
+  // @ts-expect-error LIMIT accepts integers.
+  Q.take(input, Q.param("limit", Scalar.numeric));
+  // @ts-expect-error LIMIT requires the canonical representation.
+  Q.take(input, Q.param("limit", Scalar.make("int8", Schema.String)));
+  return { command, returning };
+}
+
+type Inserts = ReturnType<typeof insertContracts>;
+export type InsertContracts = [
+  Assert<
+    Equal<
+      Q.Input<Inserts["command"]>,
+      { readonly id: number; readonly name: string }
+    >
+  >,
+  Assert<
+    Equal<
+      Q.Input<Inserts["returning"]>,
+      { readonly id: number; readonly name: string; readonly limit: bigint }
+    >
+  >,
+  Assert<
+    Equal<
+      Q.Row<Inserts["returning"]>,
+      { readonly id: number; readonly name: string }
+    >
+  >,
+];
 
 export function targetConstraints(sql: SqlClient) {
   const config = {

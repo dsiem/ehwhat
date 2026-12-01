@@ -2,8 +2,11 @@ import type { Schema } from "effect";
 import type * as IR from "./ir.js";
 import * as Scalar from "./scalar.js";
 import {
+  type CompatibleFields,
+  type InsertMismatch,
   type JoinFields,
   type SetFields,
+  type SetMismatch,
   joinProjectionFields,
   nullableField,
   setOutputFields,
@@ -90,15 +93,25 @@ export type Input<Q extends Statement> = Expand<
   RequiredInput<Meta<Q>["input"]>
 >;
 export type Needs<Q extends Statement> = Meta<Q>["needs"];
-type Value<C extends IR.Column> = C["schema"]["Type"];
-type RowOf<F extends IR.Fields> = { readonly [K in keyof F]: Value<F[K]> };
+type InputValue<C extends IR.Column> = RequiredInput<
+  C extends IR.Column ? (value: IR.ColumnValue<C>) => void : never
+>;
+type RowOf<F extends IR.Fields> = {
+  readonly [K in keyof F]: IR.ColumnValue<F[K]>;
+};
 export type Row<Q extends Statement> = RowOf<Q["fields"]>;
 type Encoding<Q extends Statement> = Meta<Q>["services"];
 type EntryValue<F> = F extends unknown ? F[Exclude<keyof F, symbol>] : never;
 type Decoding<F extends IR.Fields> =
   EntryValue<F>["schema"]["DecodingServices"];
+type NamedFields<F extends IR.Fields> = {
+  [K in keyof F as Exclude<K, symbol>]: F[K];
+};
+type FixtureRow<F extends IR.Fields> = {
+  readonly [K in keyof F as Exclude<K, symbol>]: InputValue<F[K]>;
+} & Partial<Record<Extract<keyof F, symbol>, unknown>>;
 type FixtureInput<F extends IR.Fields> = object &
-  RequiredInput<F extends IR.Fields ? (row: RowOf<F>) => void : never>;
+  RequiredInput<F extends IR.Fields ? (row: FixtureRow<F>) => void : never>;
 export type Services<Q extends Statement> = Encoding<Q> | Decoding<Q["fields"]>;
 
 type NoInputs = Record<never, never>;
@@ -125,27 +138,27 @@ export interface Physical<F extends IR.Fields> extends IR.Source {
 function freezeKeys(keys: IR.Keys): IR.Keys {
   return Object.freeze(keys.map((key) => Object.freeze([...key])));
 }
-function freezeFields<F extends IR.Fields>(fields: F): F {
-  const copy = { ...fields };
-  for (const column of Object.values(copy)) {
+function freezeFields<F extends IR.Fields>(fields: F): NamedFields<F> {
+  const entries = Object.entries(fields);
+  for (const [, column] of entries) {
     if (!Scalar.isScalar(column))
       throw new TypeError("Fields must contain scalar descriptors");
   }
-  return Object.freeze(copy);
+  return Object.freeze(Object.fromEntries(entries)) as NamedFields<F>;
 }
-// A single concrete property key witnesses a binding. A union or index signature does not.
-type SingleId<Id extends PropertyKey, Whole = Id> = Id extends unknown
-  ? [Whole] extends [Id]
-    ? {} extends Record<Id, true>
+// A literal key identifies one value. A union or an index signature can identify many.
+type SingleLiteral<K extends PropertyKey, Whole = K> = K extends unknown
+  ? [Whole] extends [K]
+    ? {} extends Record<K, true>
       ? never
-      : Id
+      : K
     : never
   : never;
 export function relation<const Name extends string, const F extends IR.Fields>(
-  name: Name & SingleId<Name>,
+  name: Name & SingleLiteral<Name>,
   fields: F,
   keys?: KeyList<F>,
-): Logical<Name, F>;
+): Logical<Name, NamedFields<F>>;
 export function relation<
   const Name extends string,
   const F extends IR.Fields,
@@ -154,14 +167,14 @@ export function relation<
   name: Name,
   fields: F,
   keys: KeyList<F>,
-  identity: Id & SingleId<Id>,
-): Logical<Name, F, Id>;
+  identity: Id & SingleLiteral<Id>,
+): Logical<Name, NamedFields<F>, Id>;
 export function relation<const Name extends string, const F extends IR.Fields>(
   name: Name,
   fields: F,
   keys: KeyList<F> = [],
   identity?: symbol,
-): Logical<Name, F, Name | symbol> {
+): Logical<Name, NamedFields<F>, Name | symbol> {
   return register(
     {
       [declarationType]: identity ?? name,
@@ -179,7 +192,7 @@ export function source<const F extends IR.Fields>(
   table: readonly [schema: string, table: string],
   fields: F,
   keys: KeyList<F> = [],
-): Physical<F> {
+): Physical<NamedFields<F>> {
   return register(
     {
       [declarationType]: "table" as const,
@@ -192,13 +205,12 @@ export function source<const F extends IR.Fields>(
   );
 }
 function query<F extends IR.Fields, I, N, R>(
-  fields: F,
-  node: IR.RelNode,
+  node: IR.RelNode & { readonly fields: F },
 ): Query<F, I, N, R> {
   return register(
     {
       kind: "read" as const,
-      fields,
+      fields: node.fields,
       node: Object.freeze(node),
       [queryType]: undefined,
     },
@@ -209,7 +221,7 @@ export function from<
   const Id extends string | symbol,
   const F extends IR.Fields,
 >(logical: Logical<string, F, Id>): Query<F, NoInputs, Id, never> {
-  return query(logical.fields, {
+  return query({
     _tag: "From",
     relation: checked(logical, declarations),
     fields: logical.fields,
@@ -218,7 +230,7 @@ export function from<
 export function table<const F extends IR.Fields>(
   physical: Physical<F>,
 ): Query<F, NoInputs, never, never> {
-  return query(physical.fields, {
+  return query({
     _tag: "Table",
     source: checked(physical, tables),
     fields: physical.fields,
@@ -228,9 +240,14 @@ export function values<const F extends IR.Fields>(
   shape: F,
   rows: ReadonlyArray<NoInfer<FixtureInput<F>>>,
   keys: KeyList<F> = [],
-): Query<F, NoInputs, never, EntryValue<F>["schema"]["EncodingServices"]> {
+): Query<
+  NamedFields<F>,
+  NoInputs,
+  never,
+  EntryValue<F>["schema"]["EncodingServices"]
+> {
   const fields = freezeFields(shape);
-  return query(fields, {
+  return query({
     _tag: "Values",
     fields,
     rows: Object.freeze(rows.map((row) => Object.freeze({ ...row }))),
@@ -281,14 +298,18 @@ function columns<F extends IR.Fields>(fields: F, binder: symbol): Columns<F> {
 export function param<const Name extends string, C extends IR.Column>(
   name: Name,
   column: C,
-): Expr<C, Readonly<Record<Name, Value<C>>>, C["schema"]["EncodingServices"]> {
+): Expr<
+  C,
+  Readonly<Record<Name, InputValue<C>>>,
+  C["schema"]["EncodingServices"]
+> {
   if (!Scalar.isScalar(column))
     throw new TypeError("Expected a scalar descriptor");
   return expr(column, { _tag: "Param", name, id: Symbol(name), column });
 }
 export function literal<C extends IR.Column>(
   column: C,
-  value: NoInfer<Value<C>>,
+  value: NoInfer<InputValue<C>>,
 ): Expr<C, NoInputs, C["schema"]["EncodingServices"]> {
   if (!Scalar.isScalar(column))
     throw new TypeError("Expected a scalar descriptor");
@@ -298,28 +319,22 @@ type Equality<
   A extends IR.Column,
   B extends IR.Column,
 > = Operators.BooleanResult<A | B>;
-type Different<A, B> = A extends unknown
-  ? B extends unknown
-    ? [A, B] extends [B, A]
-      ? never
-      : true
-    : never
-  : never;
 type DomainMismatch<
   A extends IR.Column,
   B extends IR.Column,
 > = A extends IR.Column
   ? B extends IR.Column
-    ? [NonNullable<Value<A>>] extends [NonNullable<Value<B>>]
+    ? [NonNullable<IR.ColumnValue<A>>] extends [NonNullable<IR.ColumnValue<B>>]
       ? never
-      : [NonNullable<Value<B>>] extends [NonNullable<Value<A>>]
+      : [NonNullable<IR.ColumnValue<B>>] extends [
+            NonNullable<IR.ColumnValue<A>>,
+          ]
         ? never
         : true
     : never
   : never;
 type Comparable<A extends Expr, B extends Expr> = [
-  | Different<A["column"]["sqlType"], B["column"]["sqlType"]>
-  | Different<A["column"]["representation"], B["column"]["representation"]>
+  | IR.StorageMismatch<A["column"], B["column"]>
   | DomainMismatch<A["column"], B["column"]>,
 ] extends [never]
   ? unknown
@@ -339,9 +354,13 @@ export function eq<A extends Expr, B extends Expr>(
     right: checked(right, expressions).node,
   });
 }
-type Canonical<T extends IR.SqlType> = Expr<
+type Canonical<T extends IR.SqlType, N extends boolean = boolean> = Expr<
   {
-    [K in T]: IR.Column & { readonly sqlType: K; readonly representation: K };
+    [K in T]: IR.Column & {
+      readonly sqlType: K;
+      readonly representation: K;
+      readonly nullable: N;
+    };
   }[T]
 >;
 type Numeric = Canonical<Operators.NumericType>;
@@ -469,7 +488,7 @@ export const mod = arithmetic("mod");
 export function reinterpret<
   E extends Expr,
   C extends IR.Column & {
-    readonly sqlType: NoInfer<E["column"]["sqlType"]>;
+    readonly sqlType: NoInfer<SingleLiteral<E["column"]["sqlType"]>>;
     readonly nullable: true extends NoInfer<E["column"]["nullable"]>
       ? true
       : boolean;
@@ -502,7 +521,7 @@ export function where<Q extends Query, P extends Predicate>(
   Encoding<Q> | ExprServices<P>
 > {
   const binder = Symbol("where");
-  return query(input.fields, {
+  return query({
     _tag: "Where",
     fields: input.fields,
     input: readNode(input),
@@ -534,7 +553,7 @@ export function select<Q extends Query, S extends Selection>(
 > {
   const binder = Symbol("select");
   const { fields, projection } = project(pick(columns(input.fields, binder)));
-  return query(fields, {
+  return query({
     _tag: "Select",
     fields,
     input: readNode(input),
@@ -577,7 +596,7 @@ function join<K extends IR.JoinKind>(kind: K): Join<K> {
     const { fields, projection } = project(
       pick(columns(lhs, leftBinder), columns(rhs, rightBinder)),
     );
-    return query(fields, {
+    return query({
       _tag: "Join",
       kind,
       fields,
@@ -598,46 +617,12 @@ export const fullJoin = join("full");
 export function distinct<Q extends Query>(
   input: Q,
 ): Query<Q["fields"], Input<Q>, Needs<Q>, Encoding<Q>> {
-  return query(input.fields, {
+  return query({
     _tag: "Distinct",
     input: readNode(input),
     fields: input.fields,
   });
 }
-
-type SetColumnMismatch<
-  Op extends IR.SetOperator,
-  L extends IR.Column,
-  R extends IR.Column,
-> = L extends unknown
-  ? R extends unknown
-    ? | Different<L["sqlType"], R["sqlType"]>
-      | Different<L["representation"], R["representation"]>
-      | (Op extends "union"
-          ? [NonNullable<Value<L>>, NonNullable<Value<R>>] extends [
-              NonNullable<Value<R>>,
-              NonNullable<Value<L>>,
-            ]
-            ? never
-            : true
-          : never)
-    : never
-  : never;
-
-// Every possible pair of query shapes must have the same named columns.
-type SetMismatch<
-  Op extends IR.SetOperator,
-  L extends IR.Fields,
-  R extends IR.Fields,
-> = L extends unknown
-  ? R extends unknown
-    ? | Exclude<keyof L, keyof R>
-      | Exclude<keyof R, keyof L>
-      | {
-          [K in keyof L & keyof R]: SetColumnMismatch<Op, L[K], R[K]>;
-        }[keyof L & keyof R]
-    : never
-  : never;
 
 type CompatibleOperand<
   Op extends IR.SetOperator,
@@ -675,7 +660,7 @@ function setOperation<Op extends IR.SetOperator>(
       left.fields,
       right.fields,
     );
-    return query(fields, {
+    return query({
       _tag: "Set",
       operator,
       fields,
@@ -798,7 +783,7 @@ function aggregateQuery<
       rows: aggregateRows(input.fields, aggregateScope),
     }),
   );
-  return query(fields, {
+  return query({
     ...operation,
     input: readNode(input),
     binder,
@@ -832,7 +817,7 @@ export function groupCount<
   group: (
     row: Columns<Q["fields"]>,
   ) => S & { readonly [K in NoInfer<Name>]?: never },
-  countName: Name & SingleId<Name>,
+  countName: Name & SingleLiteral<Name>,
 ): Query<
   Selected<S> & Readonly<Record<Name, typeof Scalar.int8>>,
   Input<Q> & ExprInput<EntryValue<S>>,
@@ -885,7 +870,7 @@ export function orderBy<Q extends Query, const O extends readonly Ordering[]>(
         direction,
       }),
   );
-  return query(input.fields, {
+  return query({
     _tag: "Order",
     fields: input.fields,
     input: readNode(input),
@@ -893,13 +878,7 @@ export function orderBy<Q extends Query, const O extends readonly Ordering[]>(
     order: Object.freeze(order),
   });
 }
-type Limit = Expr<
-  IR.Column & {
-    readonly sqlType: "int4";
-    readonly nullable: false;
-    readonly representation: "int4";
-  }
->;
+type Limit = Canonical<"int4" | "int8", false>;
 export function take<Q extends Query, E extends Limit>(
   input: Q,
   limit: E,
@@ -909,7 +888,7 @@ export function take<Q extends Query, E extends Limit>(
   Needs<Q>,
   Encoding<Q> | ExprServices<E>
 > {
-  return query(input.fields, {
+  return query({
     _tag: "Take",
     fields: input.fields,
     input: readNode(input),
@@ -950,14 +929,6 @@ type MergedGuarantees<P extends readonly SourceProvider[]> =
 type BoundImplementation<Id, Q extends Query> = Q extends Query
   ? Bound<Id, Input<Q>, Needs<Q>, Encoding<Q>>
   : never;
-type CompatibleFields<F extends IR.Fields> = {
-  readonly [K in keyof F]: IR.Column & {
-    readonly sqlType: F[K]["sqlType"];
-    readonly representation: F[K]["representation"];
-    readonly nullable: F[K]["nullable"] extends false ? false : boolean;
-    readonly schema: IR.Column["schema"] & { readonly Type: Value<F[K]> };
-  };
-};
 export function bind<
   const Id extends string | symbol,
   const F extends IR.Fields,
@@ -965,7 +936,7 @@ export function bind<
 >(
   logical: Logical<string, F, Id>,
   implementation: Q,
-): SourceProvider<BoundImplementation<Id, Q>, Record<SingleId<Id>, true>> {
+): SourceProvider<BoundImplementation<Id, Q>, Record<SingleLiteral<Id>, true>> {
   return register(
     {
       bindings: Object.freeze([
@@ -1084,7 +1055,7 @@ export function provide(input: Statement, provider: SourceProvider): Statement {
   const relation =
     statement.kind === "read" ? statement.node : statement.node.input;
   const provided = withBindings(relation, bindings);
-  if (statement.kind === "read") return query(statement.fields, provided);
+  if (statement.kind === "read") return query(provided);
   return register(
     {
       ...statement,
@@ -1094,17 +1065,20 @@ export function provide(input: Statement, provider: SourceProvider): Statement {
   );
 }
 
+type InsertInput<F extends IR.Fields, Q extends Query> = Q &
+  NoInfer<[InsertMismatch<F, Q["fields"]>] extends [never] ? unknown : never>;
+
+export function insertInto<const F extends IR.Fields, Q extends Query>(
+  target: Physical<F>,
+  input: InsertInput<F, Q>,
+): Command<Input<Q>, Needs<Q>, Encoding<Q>>;
 export function insertInto<
   const F extends IR.Fields,
-  Q extends Query<CompatibleFields<NoInfer<F>>>,
->(target: Physical<F>, input: Q): Command<Input<Q>, Needs<Q>, Encoding<Q>>;
-export function insertInto<
-  const F extends IR.Fields,
-  Q extends Query<CompatibleFields<NoInfer<F>>>,
+  Q extends Query,
   S extends Selection,
 >(
   target: Physical<F>,
-  input: Q,
+  input: InsertInput<F, Q>,
   returning: (row: Columns<F>) => S,
 ): Returning<
   Selected<S>,

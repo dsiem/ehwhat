@@ -2,13 +2,38 @@ import type { Schema } from "effect";
 
 export type SqlType = "text" | "int4" | "int8" | "numeric" | "boolean";
 export type Representation = SqlType | symbol;
-export interface Column {
-  readonly representation: Representation;
-  readonly pureEncoder: boolean;
+export interface ColumnStorage {
   readonly sqlType: SqlType;
+  readonly representation: Representation;
   readonly nullable: boolean;
+}
+type Different<A, B> = A extends unknown
+  ? B extends unknown
+    ? [A, B] extends [B, A]
+      ? never
+      : true
+    : never
+  : never;
+
+export type StorageMismatch<L extends ColumnStorage, R extends ColumnStorage> =
+  | Different<L["sqlType"], R["sqlType"]>
+  | Different<L["representation"], R["representation"]>;
+
+export function sameStorage(
+  left: ColumnStorage,
+  right: ColumnStorage,
+): boolean {
+  return (
+    left.sqlType === right.sqlType &&
+    left.representation === right.representation
+  );
+}
+
+export interface Column extends ColumnStorage {
+  readonly pureEncoder: boolean;
   readonly schema: Schema.Codec<unknown, unknown, unknown, unknown>;
 }
+export type ColumnValue<C extends Column> = C["schema"]["Type"];
 export type Fields = Readonly<Record<string, Column>>;
 export type Keys = readonly (readonly string[])[];
 export interface Relation {

@@ -14,26 +14,29 @@ import {
   identifier,
   marker,
 } from "./sql-dialect.js";
-import { SharedDefinitions } from "./postgres-definitions.js";
+import { SharedDefinitions } from "./shared-definitions.js";
 import {
   columnValue,
   combineRows,
-  derived,
   distinctRows,
-  fullJoinInput,
-  inputFor,
+  filterRows,
+  groupRows,
+  joinRows,
+  orderRows,
+  projectRows,
   resultItems,
   references,
   scan,
   selectList,
   statement,
+  takeRows,
   type Columns,
   type Select,
   type Value,
-} from "./postgres-sql.js";
+} from "./sql-select.js";
 import type {
   Binding,
-  Column,
+  ColumnStorage,
   Expression,
   Fields,
   Operation,
@@ -41,7 +44,6 @@ import type {
   RelNode,
   Relation,
   Source,
-  SqlType,
 } from "./ir.js";
 import {
   fail,
@@ -65,7 +67,6 @@ import {
 } from "./planner-contracts.js";
 import {
   checkKeys,
-  descriptorAccepts,
   dropExistence,
   fieldAt,
   hasKey,
@@ -83,6 +84,7 @@ import {
   upperOne,
 } from "./planner-facts.js";
 import {
+  descriptorAccepts,
   joinProjectionFields,
   validateSetOperands,
 } from "./relational-fields.js";
@@ -148,11 +150,8 @@ class ProviderScope {
   ) {}
 }
 
-interface ScalarSql {
-  readonly representation: Column["representation"];
+interface ScalarSql extends ColumnStorage {
   readonly value: ValueSql;
-  readonly sqlType: SqlType;
-  readonly nullable: boolean;
 }
 
 interface ParameterUse extends ParameterOrigin {
@@ -681,18 +680,7 @@ class Compiler {
         ]);
         return {
           ...input,
-          build: () => {
-            const query = inputFor(input.build(), "Where", this.alias);
-            const predicate = condition(query.columns).sql;
-            if (query.aggregate) {
-              const { groupBy, having } = query.aggregate;
-              return {
-                ...query,
-                aggregate: { groupBy, having: [...having, predicate] },
-              };
-            }
-            return { ...query, where: [...query.where, predicate] };
-          },
+          build: () => filterRows(input.build(), condition, this.alias),
           cardinality: dropExistence(input.cardinality),
         };
       }
@@ -708,10 +696,7 @@ class Compiler {
         return {
           ...input,
           fields,
-          build: () => {
-            const query = inputFor(input.build(), "Select", this.alias);
-            return { ...query, columns: projection(query.columns) };
-          },
+          build: () => projectRows(input.build(), projection, this.alias),
           keys: projectKeys(input.keys, node.binder, node.projection),
         };
       }
@@ -734,16 +719,7 @@ class Compiler {
         return {
           ...input,
           order: total ? "total" : "partial",
-          build: () => {
-            const query = inputFor(input.build(), "Order", this.alias);
-            return {
-              ...query,
-              order: sorts.map(({ value, direction }) => ({
-                value: value(query.columns),
-                direction,
-              })),
-            };
-          },
+          build: () => orderRows(input.build(), sorts, this.alias),
         };
       }
       case "Take": {
@@ -755,10 +731,7 @@ class Compiler {
           this.perUseOperations++;
         return {
           ...input,
-          build: () => ({
-            ...inputFor(input.build(), "Take", this.alias),
-            limit,
-          }),
+          build: () => takeRows(input.build(), limit, this.alias),
           cardinality: limitedCardinality(input.cardinality, node.limit),
         };
       }
@@ -896,16 +869,17 @@ class Compiler {
         const query = input.build();
         const fields = Object.keys(node.fields);
         if (fields.length === query.columns.size) return query;
-        const source = inputFor(query, "Select", this.alias);
-        return {
-          ...source,
-          columns: new Map(
-            fields.map((field) => [
-              field,
-              columnValue(source.columns, field, origin),
-            ]),
-          ),
-        };
+        return projectRows(
+          query,
+          (columns) =>
+            new Map(
+              fields.map((field) => [
+                field,
+                columnValue(columns, field, origin),
+              ]),
+            ),
+          this.alias,
+        );
       },
       keys:
         upperOne(input.cardinality) && relation.keys.length
@@ -1054,33 +1028,15 @@ class Compiler {
       path,
     );
     return {
-      build: () => {
-        let lhs: Select;
-        let rhs: Select;
-        let match = "";
-        if (node.kind === "full" && this.dialect === "postgres") {
-          const leftInput = fullJoinInput(left.build(), this.alias);
-          const rightInput = fullJoinInput(right.build(), this.alias);
-          lhs = leftInput.query;
-          rhs = rightInput.query;
-          match = `${leftInput.match} OPERATOR(pg_catalog.=) ${rightInput.match}`;
-        } else if (node.kind === "inner") {
-          lhs = inputFor(left.build(), "Join", this.alias);
-          rhs = inputFor(right.build(), "Join", this.alias);
-        } else {
-          lhs = derived(left.build(), this.alias);
-          rhs = derived(right.build(), this.alias);
-        }
-        const condition = predicate(lhs.columns, rhs.columns).sql;
-        const on = match ? `${match} AND (${condition})` : condition;
-        const keyword =
-          node.kind === "inner" ? "JOIN" : `${node.kind.toUpperCase()} JOIN`;
-        const from = `(${lhs.from} ${keyword} ${rhs.from} ON ${on})`;
-        return {
-          ...scan(this.dialect, from, projection(lhs.columns, rhs.columns)),
-          where: [...lhs.where, ...rhs.where],
-        };
-      },
+      build: () =>
+        joinRows(
+          node.kind,
+          left.build,
+          right.build,
+          predicate,
+          projection,
+          this.alias,
+        ),
       fields: node.fields,
       order: "none",
       keys: joinKeys(node, left, right),
@@ -1111,19 +1067,7 @@ class Compiler {
       path,
     );
     return {
-      build: () => {
-        const query = inputFor(input.build(), "Aggregate", this.alias);
-        const groups = group(query.columns);
-        return {
-          ...query,
-          columns: projection(groups, query.columns),
-          aggregate: {
-            groupBy: Array.from(groups.values(), (value) => value.sql),
-            having: [],
-          },
-          order: [],
-        };
-      },
+      build: () => groupRows(input.build(), group, projection, this.alias),
       fields: node.fields,
       order: "none",
       keys: projectKeys(

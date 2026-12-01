@@ -1,4 +1,4 @@
-import type { Fields, SetOperator } from "./ir.js";
+import type { Fields, JoinKind, SetOperator } from "./ir.js";
 import { fail, type Dialect, type Path } from "./planner-contracts.js";
 import { alignDuckDBDecimal, cast, identifier } from "./sql-dialect.js";
 
@@ -10,8 +10,8 @@ export interface Value {
 
 export type Columns = ReadonlyMap<string, Value>;
 
-interface Sort {
-  readonly value: Value;
+interface Sort<T> {
+  readonly value: T;
   readonly direction: "ASC" | "DESC";
 }
 
@@ -24,7 +24,7 @@ export interface Select {
     readonly groupBy: readonly string[];
     readonly having: readonly string[];
   };
-  readonly order: readonly Sort[];
+  readonly order: readonly Sort<Value>[];
   readonly limit?: string;
 }
 
@@ -154,7 +154,7 @@ export function stored(query: Select, withMatch = false) {
   };
 }
 
-export function derived(query: Select, alias: () => string): Select {
+function derived(query: Select, alias: () => string): Select {
   const source = stored(query);
   return source.read(`(${source.sql})`, alias());
 }
@@ -223,7 +223,7 @@ export function combineRows(
   );
 }
 
-export function fullJoinInput(query: Select, alias: () => string) {
+function fullJoinInput(query: Select, alias: () => string) {
   // OFFSET prevents constant folding from erasing the hashable FULL JOIN key.
   const source = stored(query, true);
   const name = alias();
@@ -262,10 +262,106 @@ function needsSubquery(query: Select, next: Consumer): boolean {
   }
 }
 
-export function inputFor(
-  query: Select,
-  next: Consumer,
+function inputFor(query: Select, next: Consumer, alias: () => string): Select {
+  return needsSubquery(query, next) ? derived(query, alias) : query;
+}
+
+export function projectRows(
+  input: Select,
+  projection: (columns: Columns) => Columns,
   alias: () => string,
 ): Select {
-  return needsSubquery(query, next) ? derived(query, alias) : query;
+  const query = inputFor(input, "Select", alias);
+  return { ...query, columns: projection(query.columns) };
+}
+
+export function filterRows(
+  input: Select,
+  condition: (columns: Columns) => Value,
+  alias: () => string,
+): Select {
+  const query = inputFor(input, "Where", alias);
+  const predicate = condition(query.columns).sql;
+  if (query.aggregate) {
+    const { groupBy, having } = query.aggregate;
+    return { ...query, aggregate: { groupBy, having: [...having, predicate] } };
+  }
+  return { ...query, where: [...query.where, predicate] };
+}
+
+export function orderRows(
+  input: Select,
+  sorts: readonly Sort<(columns: Columns) => Value>[],
+  alias: () => string,
+): Select {
+  const query = inputFor(input, "Order", alias);
+  return {
+    ...query,
+    order: sorts.map(({ value, direction }) => ({
+      value: value(query.columns),
+      direction,
+    })),
+  };
+}
+
+export function takeRows(
+  input: Select,
+  limit: string,
+  alias: () => string,
+): Select {
+  return { ...inputFor(input, "Take", alias), limit };
+}
+
+export function groupRows(
+  input: Select,
+  group: (columns: Columns) => Columns,
+  projection: (groups: Columns, columns: Columns) => Columns,
+  alias: () => string,
+): Select {
+  const query = inputFor(input, "Aggregate", alias);
+  const groups = group(query.columns);
+  return {
+    ...query,
+    columns: projection(groups, query.columns),
+    aggregate: {
+      groupBy: Array.from(groups.values(), (value) => value.sql),
+      having: [],
+    },
+    order: [],
+  };
+}
+
+export function joinRows(
+  kind: JoinKind,
+  left: () => Select,
+  right: () => Select,
+  predicate: (left: Columns, right: Columns) => Value,
+  projection: (left: Columns, right: Columns) => Columns,
+  alias: () => string,
+): Select {
+  const leftQuery = left();
+  let lhs: Select;
+  let rhs: Select;
+  let match = "";
+  if (kind === "full" && leftQuery.dialect === "postgres") {
+    const leftInput = fullJoinInput(leftQuery, alias);
+    const rightInput = fullJoinInput(right(), alias);
+    lhs = leftInput.query;
+    rhs = rightInput.query;
+    match = `${leftInput.match} OPERATOR(pg_catalog.=) ${rightInput.match}`;
+  } else if (kind === "inner") {
+    lhs = inputFor(leftQuery, "Join", alias);
+    rhs = inputFor(right(), "Join", alias);
+  } else {
+    lhs = derived(leftQuery, alias);
+    rhs = derived(right(), alias);
+  }
+  const condition = predicate(lhs.columns, rhs.columns).sql;
+  const on = match ? `${match} AND (${condition})` : condition;
+  const keyword = kind === "inner" ? "JOIN" : `${kind.toUpperCase()} JOIN`;
+  const from = `(${lhs.from} ${keyword} ${rhs.from} ON ${on})`;
+  return {
+    ...scan(lhs.dialect, from, projection(lhs.columns, rhs.columns)),
+    where: [...lhs.where, ...rhs.where],
+  };
 }
