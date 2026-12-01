@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect";
+import { Effect, pipe, Schema } from "effect";
 import type { SqlClient } from "effect/sql/SqlClient";
 import type {
   boundLeaderboard,
@@ -54,6 +54,19 @@ const bound = Q.provide(
 );
 
 const ExtraUsers = Q.relation("ExtraUsers", Users.fields);
+const matchingId = Q.where(
+  (u: { readonly id: Q.Expr<typeof Scalar.int4, {}, never> }) =>
+    Q.eq(u.id, Q.param("id", Scalar.int4)),
+);
+const selectFlag = Q.select(() => ({ active: Q.param("flag", Scalar.bool) }));
+const usersById = matchingId(logical);
+const flagUsers = pipe(usersById, selectFlag);
+const usersNamed = pipe(
+  Q.from(Users),
+  Q.where((u) => Q.eq(u.name, Q.param("name", Scalar.text))),
+  Q.select((u) => ({ userId: u.id })),
+  Q.provide(Q.bind(Users, users)),
+);
 const supplied = Q.provide(logical, Q.bind(Users, Q.from(ExtraUsers)));
 const unused = Q.provide(Q.from(Orders), Q.bind(Users, users));
 const withAliases = Q.select(Q.from(Users), (u) => ({
@@ -61,6 +74,13 @@ const withAliases = Q.select(Q.from(Users), (u) => ({
   prefix: Q.param("prefix", Scalar.text),
   flag: Q.param("flag", Scalar.bool),
 }));
+function filterEither(input: typeof usersById | typeof withAliases) {
+  return pipe(
+    input,
+    Q.where((u) => Q.isNull(u.id)),
+    Q.select((u) => ({ id: u.id })),
+  );
+}
 const nullable = Q.select(
   Q.values({ n: Scalar.nullable(Scalar.int4) }, []),
   (r) => ({
@@ -86,7 +106,10 @@ export function serviceful(
   return {
     input,
     output,
-    both: Q.select(input, () => ({ value: Q.param("result", name) })),
+    both: pipe(
+      input,
+      Q.select(() => ({ value: Q.param("result", name) })),
+    ),
     discardOutput: Q.select(output, () => ({ one: Q.literal(Scalar.int4, 1) })),
   };
 }
@@ -155,6 +178,28 @@ export type UncertainContracts = [
   Assert<Equal<Q.Input<Uncertain["unionName"]>, { readonly name: string }>>,
 ];
 export type Contracts = [
+  Assert<
+    Equal<
+      Q.Input<ReturnType<typeof filterEither>>,
+      Q.Input<typeof usersById | typeof withAliases>
+    >
+  >,
+  Assert<Equal<Q.Row<typeof usersById>, Q.Row<typeof logical>>>,
+  Assert<Equal<Q.Needs<typeof flagUsers>, "Orders" | "Users">>,
+  Assert<
+    Equal<
+      Q.Input<typeof flagUsers>,
+      { readonly limit: number; readonly id: number; readonly flag: boolean }
+    >
+  >,
+  Assert<Equal<Q.Row<typeof usersNamed>, { readonly userId: number }>>,
+  Assert<
+    Equal<
+      Q.Input<typeof usersNamed>,
+      { readonly name: string; readonly tenantId: string }
+    >
+  >,
+  Assert<Equal<Q.Needs<typeof usersNamed>, never>>,
   Assert<Equal<Q.Needs<typeof leaderboard>, "Users" | "Orders">>,
   Assert<Equal<Q.Input<typeof leaderboard>, { readonly limit: number }>>,
   Assert<
@@ -215,6 +260,18 @@ export type Contracts = [
 ];
 
 export function invalidPrograms() {
+  // @ts-expect-error this reusable filter needs an id column
+  matchingId(Q.from(Orders));
+  pipe(
+    Q.from(Users),
+    // @ts-expect-error a piped filter still requires a SQL predicate
+    Q.where((u) => u.id),
+  );
+  pipe(
+    usersNamed,
+    // @ts-expect-error the preceding projection removed the name field
+    Q.select((u) => ({ name: u.name })),
+  );
   const widenedId: symbol = Symbol("Users");
   // @ts-expect-error identity must retain its unique symbol type
   Q.relation("Users", rowKeys, [], widenedId);

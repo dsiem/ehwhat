@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Effect, Schema, Stream } from "effect";
+import { Effect, pipe, Schema, Stream } from "effect";
 import * as Compute from "../src/compute.js";
 import * as Q from "../src/query.js";
 import * as Scalar from "../src/scalar.js";
@@ -124,10 +124,18 @@ test("run plans and executes one-off reads with or without parameters", async ()
         const { compute } = yield* setup;
         const rows = Q.values({ n: Scalar.int4 }, [{ n: 1 }, { n: 2 }]);
         const n = Q.param("n", Scalar.int4);
-        const matching = Q.where(rows, (row) => Q.eq(row.n, n));
+        const numbers = Q.relation("Numbers", rows.fields);
+        const matching = pipe(
+          Q.from(numbers),
+          Q.where((row) => Q.eq(row.n, n)),
+          Q.select((row) => ({ number: row.n })),
+          Q.provide(Q.bind(numbers, rows)),
+        );
 
         assert.deepEqual(yield* compute.run(rows), [{ n: 1 }, { n: 2 }]);
-        assert.deepEqual(yield* compute.run(matching, { n: 2 }), [{ n: 2 }]);
+        assert.deepEqual(yield* compute.run(matching, { n: 2 }), [
+          { number: 2 },
+        ]);
       }),
     ),
   );

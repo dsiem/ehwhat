@@ -52,7 +52,7 @@ pnpm exec node --import tsx test/walkthrough-local.ts
 
 ## 2. Filter, sort, and limit with typed inputs
 
-Find the first west user by ID and return their name under `displayName`.
+Add `pipe` to the import from `effect`. Find the first west user by ID and return their name under `displayName`.
 
 ```ts
 const users = Q.values(
@@ -66,10 +66,13 @@ const users = Q.values(
 );
 const tenant = Q.param("tenant", Scalar.text);
 const limit = Q.param("limit", Scalar.int4);
-const filtered = Q.where(users, (row) => Q.eq(row.tenant, tenant));
-const sorted = Q.orderBy(filtered, (row) => [Q.asc(row.id)]);
-const names = Q.select(sorted, (row) => ({ displayName: row.name }));
-const query = Q.take(names, limit);
+const query = pipe(
+  users,
+  Q.where((row) => Q.eq(row.tenant, tenant)),
+  (query) => Q.orderBy(query, (row) => [Q.asc(row.id)]),
+  Q.select((row) => ({ displayName: row.name })),
+  (query) => Q.take(query, limit),
+);
 
 const recipe = compute.run(query, { tenant: "west", limit: 1 });
 ```
@@ -80,7 +83,7 @@ The result is `[{ displayName: "Mei" }]`. The callbacks receive symbolic columns
 
 Use `Q.relation` to describe the fields and key a directory needs. Bind that same relation to fixtures and then to a physical table.
 
-Add `Provider` to the import from `ehwhat`.
+Add `pipe` to the import from `effect` and `Provider` to the import from `ehwhat`.
 
 ```ts
 const Users = Q.relation("Users", { id: Scalar.int4, name: Scalar.text }, [
@@ -88,12 +91,15 @@ const Users = Q.relation("Users", { id: Scalar.int4, name: Scalar.text }, [
 ]);
 const directory = Q.orderBy(Q.from(Users), (row) => [Q.asc(row.id)]);
 const inline = Q.values(Users.fields, [{ id: 2, name: "Mei" }], [["id"]]);
-const fromFixture = Q.provide(directory, Provider.bind(Users, inline));
+const fromFixture = pipe(directory, Q.provide(Provider.bind(Users, inline)));
 
 const table = Q.source("commerce", ["public", "tutorial_users"], Users.fields, [
   ["id"],
 ]);
-const fromTable = Q.provide(directory, Provider.bind(Users, Q.table(table)));
+const fromTable = pipe(
+  directory,
+  Q.provide(Provider.bind(Users, Q.table(table))),
+);
 
 const recipe = Effect.gen(function* () {
   yield* sql.unsafe(
@@ -116,7 +122,7 @@ Both reads return `[{ id: 2, name: "Mei" }]`. `Q.Needs<typeof directory>` is `"U
 
 Mei has one west order and one east order. Ravi has two west orders. Bind `Orders` to a tenant-filtered query so the count sees only the orders for the requested tenant.
 
-Add `Provider` to the import from `ehwhat`.
+Add `pipe` to the import from `effect` and `Provider` to the import from `ehwhat`.
 
 ```ts
 const Users = Q.relation("Users", { id: Scalar.int4, name: Scalar.text }, [
@@ -160,19 +166,19 @@ const ranked = Q.take(
   Q.param("limit", Scalar.int4),
 );
 
-const query = Q.provide(
-  ranked,
-  Provider.merge(
-    Provider.bind(
-      Users,
-      Q.where(userRows, (row) => Q.eq(row.tenant, tenant)),
-    ),
-    Provider.bind(
-      Orders,
-      Q.where(orderRows, (row) => Q.eq(row.tenant, tenant)),
-    ),
-  ),
+const westUsers = pipe(
+  userRows,
+  Q.where((row) => Q.eq(row.tenant, tenant)),
 );
+const westOrders = pipe(
+  orderRows,
+  Q.where((row) => Q.eq(row.tenant, tenant)),
+);
+const sources = Provider.merge(
+  Provider.bind(Users, westUsers),
+  Provider.bind(Orders, westOrders),
+);
+const query = pipe(ranked, Q.provide(sources));
 const recipe = compute.run(query, { tenant: "west", limit: 2 });
 ```
 

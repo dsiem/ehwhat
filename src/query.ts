@@ -1,4 +1,5 @@
 import type { Schema } from "effect";
+import { dual } from "effect/Function";
 import type * as IR from "./ir.js";
 import * as Scalar from "./scalar.js";
 import {
@@ -499,15 +500,16 @@ export function isNull<A extends Expr>(
   });
 }
 type Predicate = Canonical<"boolean">;
-export function where<Q extends Query, P extends Predicate>(
-  input: Q,
-  predicate: (row: Columns<Q["fields"]>) => P,
-): Query<
+type Filtered<Q extends Query, P extends Predicate> = Query<
   Q["fields"],
   Input<Q> & ExprInput<P>,
   Needs<Q>,
   Encoding<Q> | ExprServices<P>
-> {
+>;
+function filterQuery<Q extends Query, P extends Predicate>(
+  input: Q,
+  predicate: (row: Columns<Q["fields"]>) => P,
+): Filtered<Q, P> {
   const binder = Symbol("where");
   return query({
     _tag: "Where",
@@ -518,6 +520,17 @@ export function where<Q extends Query, P extends Predicate>(
       .node,
   });
 }
+// In a pipe the preceding query types the callback. A standalone transform
+// learns the full query contract when it is applied.
+export const where = dual<
+  <Q extends Query<F>, P extends Predicate, F extends IR.Fields = Q["fields"]>(
+    predicate: (row: Columns<F>) => P,
+  ) => Query<F> extends Q
+    ? <Self extends Q>(input: Self) => Filtered<Self, P>
+    : (input: Q) => Filtered<Q, P>,
+  typeof filterQuery
+>(2, filterQuery);
+
 function project<S extends Selection>(selection: S) {
   const entries = Object.entries(selection);
   const fields = Object.freeze(
@@ -530,15 +543,16 @@ function project<S extends Selection>(selection: S) {
   );
   return { fields, projection };
 }
-export function select<Q extends Query, S extends Selection>(
-  input: Q,
-  pick: (row: Columns<Q["fields"]>) => S,
-): Query<
+type Projected<Q extends Query, S extends Selection> = Query<
   Selected<S>,
   Input<Q> & ExprInput<EntryValue<S>>,
   Needs<Q>,
   Encoding<Q> | ExprServices<EntryValue<S>>
-> {
+>;
+function selectQuery<Q extends Query, S extends Selection>(
+  input: Q,
+  pick: (row: Columns<Q["fields"]>) => S,
+): Projected<Q, S> {
   const binder = Symbol("select");
   const { fields, projection } = project(pick(columns(input.fields, binder)));
   return query({
@@ -549,6 +563,15 @@ export function select<Q extends Query, S extends Selection>(
     projection,
   });
 }
+export const select = dual<
+  <Q extends Query<F>, S extends Selection, F extends IR.Fields = Q["fields"]>(
+    pick: (row: Columns<F>) => S,
+  ) => Query<F> extends Q
+    ? <Self extends Q>(input: Self) => Projected<Self, S>
+    : (input: Q) => Projected<Q, S>,
+  typeof selectQuery
+>(2, selectQuery);
+
 type Join<K extends IR.JoinKind> = <
   L extends Query,
   R extends Query,
@@ -1027,11 +1050,14 @@ type Provided<
   : Q extends Returning
     ? Returning<Q["fields"], C["input"], C["needs"], C["services"]>
     : Command<C["input"], C["needs"], C["services"]>;
-export function provide<Q extends Statement, P extends SourceProvider>(
+function provideStatement<Q extends Statement, P extends SourceProvider>(
   input: Q,
   provider: P,
 ): Provided<Q, P>;
-export function provide(input: Statement, provider: SourceProvider): Statement {
+function provideStatement(
+  input: Statement,
+  provider: SourceProvider,
+): Statement {
   const statement = checked(input, statements);
   const bindings = checked(provider, sourceProviders).bindings;
   const relation =
@@ -1046,6 +1072,12 @@ export function provide(input: Statement, provider: SourceProvider): Statement {
     statements,
   );
 }
+export const provide = dual<
+  <P extends SourceProvider>(
+    provider: P,
+  ) => <Q extends Statement>(input: Q) => Provided<Q, P>,
+  typeof provideStatement
+>(2, provideStatement);
 
 type InsertInput<F extends IR.Fields, Q extends Query> = Q &
   NoInfer<[InsertMismatch<F, Q["fields"]>] extends [never] ? unknown : never>;

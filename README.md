@@ -68,10 +68,15 @@ Who placed the most orders in the west tenant? Ravi has two west orders. Mei has
 The leaderboard counts whatever its `Orders` relation supplies. The tenant policy defines which orders count while it still has access to each record’s tenant:
 
 ```ts
+import { pipe } from "effect";
+
 const tenantId = Q.param("tenantId", Scalar.text);
 const ordersForTenant = Provider.bind(
   Orders,
-  Q.where(Q.from(OrderRecords), (order) => Q.eq(order.tenant, tenantId)),
+  pipe(
+    Q.from(OrderRecords),
+    Q.where((order) => Q.eq(order.tenant, tenantId)),
+  ),
 );
 ```
 
@@ -92,25 +97,25 @@ pnpm exec node --import tsx --test --test-name-pattern="the order provider" test
 Import the declaration values from the module that defines the report. The bare `leaderboard` needs `Users` and `Orders`. Supply both when your input already contains the users and orders to rank.
 
 ```ts
+import { pipe } from "effect";
 import { Provider, Q } from "ehwhat";
 import { leaderboard, Orders, Users } from "./leaderboard.js";
 
-const report = Q.provide(
-  leaderboard,
-  Provider.merge(
-    Provider.bind(
-      Users,
-      Q.values(Users.fields, [{ id: 8, name: "Ravi" }], [["id"]]),
-    ),
-    Provider.bind(Orders, Q.values(Orders.fields, [{ userId: 8 }])),
+const sources = Provider.merge(
+  Provider.bind(
+    Users,
+    Q.values(Users.fields, [{ id: 8, name: "Ravi" }], [["id"]]),
   ),
+  Provider.bind(Orders, Q.values(Orders.fields, [{ userId: 8 }])),
 );
+const report = pipe(leaderboard, Q.provide(sources));
 // Q.Input<typeof report> requires only limit.
 ```
 
 To reuse the same tenant policy across queries, supply its record sources once. This example maps them to tables in the `sales` schema. Physical field names must match the column names exactly. Use `Q.select` in a provider to rename columns.
 
 ```ts
+import { pipe } from "effect";
 import { Provider, Q } from "ehwhat";
 import {
   leaderboard,
@@ -128,7 +133,7 @@ const records = Provider.merge(
   Provider.bind(OrderRecords, Q.table(orders)),
 );
 const tenantTables = Provider.provide(tenantPolicy, records);
-const query = Q.provide(leaderboard, tenantTables);
+const query = pipe(leaderboard, Q.provide(tenantTables));
 // Q.Needs<typeof query> is never. Execution takes { tenantId, limit }.
 ```
 
@@ -227,7 +232,7 @@ Run returning inserts outside an existing DuckDB transaction. Compute owns the t
 Use `Spark.make` with a Spark 4.x session. The executor receives a SQL statement and a map of named parameters and returns an Effect containing the result rows. For example, with an open session from the Databricks SQL driver for Node.js, pass the map as `namedParameters`. [Driver parameter binding](https://github.com/databricks/databricks-sql-nodejs/blob/main/CHANGELOG.md)
 
 ```ts
-import { Effect } from "effect";
+import { Effect, pipe } from "effect";
 import { Q, Scalar, Spark, sparkCapabilities } from "ehwhat";
 
 const compute = Spark.make(
@@ -252,7 +257,10 @@ const compute = Spark.make(
 );
 
 const users = Q.values({ id: Scalar.int8 }, [{ id: 9007199254740993n }]);
-const byId = Q.where(users, (row) => Q.eq(row.id, Q.param("id", Scalar.int8)));
+const byId = pipe(
+  users,
+  Q.where((row) => Q.eq(row.id, Q.param("id", Scalar.int8))),
+);
 const rows = await Effect.runPromise(
   compute.run(byId, { id: 9007199254740993n }),
 );
@@ -270,6 +278,8 @@ For physical sources, the domain’s `database` names the Spark catalog. For exa
 The following query keeps sales of one to ten units and returns the total value and price range for each region.
 
 ```ts
+import { pipe } from "effect";
+
 const sales = Q.values(
   { region: Scalar.text, units: Scalar.int4, price: Scalar.int4 },
   [
@@ -277,8 +287,11 @@ const sales = Q.values(
     { region: "west", units: 1, price: 9 },
   ],
 );
-const eligible = Q.where(sales, (s) =>
-  Q.between(s.units, Q.literal(Scalar.int4, 1), Q.literal(Scalar.int4, 10)),
+const eligible = pipe(
+  sales,
+  Q.where((s) =>
+    Q.between(s.units, Q.literal(Scalar.int4, 1), Q.literal(Scalar.int4, 10)),
+  ),
 );
 const summary = Q.aggregate(
   eligible,
@@ -311,14 +324,18 @@ Aggregates with a selector skip null inputs. When the selector yields no non-nul
 `Q.leftJoin`, `Q.rightJoin` and `Q.fullJoin` take the same predicate and projection callbacks as `Q.innerJoin`. The predicate sees each input's original fields. In the projection, columns from a missing row are nullable, and `Q.isNull` can test them.
 
 ```ts
+import { pipe } from "effect";
+
 const directory = Q.leftJoin(
   users,
   teams,
   (user, team) => Q.eq(user.teamId, team.id),
   (user, team) => ({ user: user.name, team: team.name }),
 );
-const teamNames = Q.distinct(
-  Q.select(directory, (row) => ({ name: row.team })),
+const teamNames = pipe(
+  directory,
+  Q.select((row) => ({ name: row.team })),
+  Q.distinct,
 );
 ```
 
@@ -342,6 +359,23 @@ Keep DuckDB’s `error_on_division_by_zero` and Spark’s `spark.sql.ansi.enable
 `Q.take` accepts a non-nullable expression with the canonical `int4` or `int8` representation. For a 64-bit row limit, use `Q.param("limit", Scalar.int8)` and pass a value such as `{ limit: 5n }`. Spark limits must fit a signed 32-bit integer.
 
 ## Query and provider contracts
+
+`Q.where`, `Q.select`, and `Q.provide` also work in an Effect pipeline. Each callback sees the fields from the preceding step.
+
+```ts
+import { pipe } from "effect";
+import { Provider, Q, Scalar } from "ehwhat";
+
+const Users = Q.relation("Users", { id: Scalar.int4, name: Scalar.text });
+const rows = Q.values(Users.fields, [{ id: 1, name: "Mei" }]);
+const namesById = pipe(
+  Q.from(Users),
+  Q.where((user) => Q.eq(user.id, Q.param("id", Scalar.int4))),
+  Q.select((user) => ({ name: user.name })),
+  Q.provide(Provider.bind(Users, rows)),
+);
+// yield* compute.run(namesById, { id: 1 }) → [{ name: "Mei" }]
+```
 
 - `Q.select`, `Q.where`, `Q.innerJoin`, `Q.groupCount`, `Q.orderBy` and `Q.take` construct inspectable syntax. Each callback runs once against symbolic columns. The join's projection names the result fields. Choose a single literal name for the count field. If a computed group key has the same name, planning fails with a `PlanningError` at that key. An empty grouping key produces a global count, including zero on empty input.
 - `Scalar.int4`, `Scalar.int8`, `Scalar.numeric`, `Scalar.text` and `Scalar.bool` describe SQL values. `Scalar.numeric` reads and writes exact decimal strings. `Scalar.nullable` admits SQL null. `Q.isNull` tests for null.
@@ -377,9 +411,12 @@ When a query uses the same repeatable fixture-backed relation more than once in 
 A report that runs on any of the three engines can accept `Compute.QueryOperations`. Plan and execute on the compute passed by the caller. Type inference carries its driver errors and the query’s parameter and row types through the function.
 
 ```ts
+import { pipe } from "effect";
+
 const scores = Q.values({ score: Scalar.int4 }, [{ score: 3 }, { score: 7 }]);
-const highScores = Q.where(scores, (row) =>
-  Q.gte(row.score, Q.param("minimum", Scalar.int4)),
+const highScores = pipe(
+  scores,
+  Q.where((row) => Q.gte(row.score, Q.param("minimum", Scalar.int4))),
 );
 
 function readScores<T extends string, D extends Compute.Dialect, E>(
