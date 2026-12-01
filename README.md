@@ -220,6 +220,8 @@ DuckDB binds `Scalar.numeric` parameters and literals as `DECIMAL(28,9)`. Inputs
 
 Run returning inserts outside an existing DuckDB transaction. Compute owns the transaction so it can roll back a failed decode or cardinality check. Use `compute.write` for inserts inside a caller-owned transaction.
 
+`compute.stream` reads incrementally on a dedicated DuckDB connection. On a reserved connection or inside a transaction, DuckDB materializes the query result before delivering it in chunks. This lets the consumer run another query on the same connection between rows.
+
 ## Run a query on Apache Spark SQL
 
 Use `Spark.make` with a Spark 4.x session. The executor receives a SQL statement and a map of named parameters and returns an Effect containing the result rows. For example, with an open session from the Databricks SQL driver for Node.js, pass the map as `namedParameters`. [Driver parameter binding](https://github.com/databricks/databricks-sql-nodejs/blob/main/CHANGELOG.md)
@@ -326,12 +328,12 @@ Set operands must expose the same field names, SQL types and storage representat
 
 ## Scalar expressions
 
-| Operation                      | Constructors                                                                                                                                                                              |
-| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Boolean logic                  | `Q.and`, `Q.or`, `Q.not`                                                                                                                                                                  |
-| Comparison                     | `Q.eq`, `Q.ne`, `Q.lt`, `Q.lte`, `Q.gt`, `Q.gte`                                                                                                                                          |
+| Operation                      | Constructors                                                                                                                                                                       |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Boolean logic                  | `Q.and`, `Q.or`, `Q.not`                                                                                                                                                           |
+| Comparison                     | `Q.eq`, `Q.ne`, `Q.lt`, `Q.lte`, `Q.gt`, `Q.gte`                                                                                                                                   |
 | Range, membership, and pattern | `Q.between(value, low, high)` includes both endpoints. `Q.inList(value, choices)` tests membership. `Q.like(value, pattern)` accepts SQL text patterns with `%` and `_` wildcards. |
-| Arithmetic                     | `Q.add`, `Q.subtract`, `Q.multiply`, `Q.divide`, `Q.mod`                                                                                                                                  |
+| Arithmetic                     | `Q.add`, `Q.subtract`, `Q.multiply`, `Q.divide`, `Q.mod`                                                                                                                           |
 
 Pass column expressions, `Q.literal`, or `Q.param` as operands. SQL predicates can evaluate to unknown, which decodes as `null`. Filters keep only true rows. An empty membership list yields false. Arithmetic accepts `int4`, `int8`, and `numeric` operands. Mixed operands use the wider SQL type. Integer division truncates toward zero.
 
@@ -356,7 +358,7 @@ Pass column expressions, `Q.literal`, or `Q.param` as operands. SQL predicates c
 
 The planner checks binders, capabilities and source access, then generates parameterized SQL. The compute validates the plan’s physical source declarations against its engine’s catalog. Read `plan.sql` and `plan.explanation` to see the target, binding paths, parameters, capabilities, sources, keys, ordering and cardinality. A `PlanningError` includes the operator path that caused it.
 
-Each application service declares its compute role, as `ReportingCompute` does in the leaderboard example. The Layer preserves that target in the plan type, and its instance checks ownership at execution. Construct the compute with a client whose connections serve the configured database. Targets default to PostgreSQL when the dialect is omitted. The domain-to-database mapping is deployment configuration. Catalog validation observes the database name, table columns, types, nullability and declared keys. Each plan describes a physical table once and checks all declarations for that table against the observation. PostgreSQL text columns must use the database's default collation. DuckDB targets use binary text comparisons for tables and fixtures. Replan after schema or deployment changes.
+Each application service declares its compute role, as `ReportingCompute` does in the leaderboard example. The Layer preserves that target in the plan type, and its instance checks ownership at execution. Construct the compute with a client whose connections serve the configured database. Targets default to PostgreSQL when the dialect is omitted. The domain-to-database mapping is deployment configuration. Each plan describes a physical table once and checks every declaration against its columns, types, and nullability. PostgreSQL and DuckDB also verify declared keys against enforced uniqueness constraints. Spark rejects declared physical keys because its catalog cannot establish that guarantee. PostgreSQL text columns must use the database's default collation, DuckDB uses binary comparisons, and Spark requires `UTF8_BINARY`. Replan after schema or deployment changes.
 
 When a query uses the same repeatable fixture-backed relation more than once in one provider scope, the planner emits one common table expression. This also applies when one join input uses the fixture directly and the other reaches it through a provider, in either join order. Physical scans execute at each use because database row policies can change the result of a scan. A limit with tied or unspecified ordering also makes its own choice at each use. The explanation records its definition and use paths. Named parameters encode once per execution. Custom literals and fixture codecs encode once per occurrence, even when a query object is reused.
 

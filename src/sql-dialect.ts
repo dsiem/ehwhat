@@ -1,13 +1,8 @@
-import { duckdbDecimalPrecision, duckdbDecimalScale } from "./numeric.js";
+import { fixedDecimals } from "./numeric.js";
 import type { AggregateCall, SqlType } from "./ir.js";
-import {
-  fail,
-  postgresTypeName,
-  type Dialect,
-  type Path,
-} from "./planner-contracts.js";
+import { fail, type Dialect, type Path } from "./planner-contracts.js";
 
-const dialectName = {
+export const dialectName = {
   spark: "Spark",
   duckdb: "DuckDB",
   postgres: "PostgreSQL",
@@ -36,26 +31,45 @@ export function identifier(dialect: Dialect, name: string, path: Path): string {
   return quote + name.replaceAll(quote, quote + quote) + quote;
 }
 
-const sparkTypes = {
-  text: "STRING",
-  int4: "INT",
-  int8: "BIGINT",
-  numeric: "DECIMAL(38,18)",
-  boolean: "BOOLEAN",
-} satisfies Record<SqlType, string>;
+const typeNames = {
+  // PostgreSQL resolves these SQL type keywords to built-ins regardless of
+  // search_path. The name text needs an explicit schema.
+  postgres: {
+    text: "pg_catalog.text",
+    int4: "int",
+    int8: "bigint",
+    numeric: "numeric",
+    boolean: "boolean",
+  },
+  duckdb: {
+    text: "VARCHAR",
+    int4: "INTEGER",
+    int8: "BIGINT",
+    numeric: fixedDecimals.duckdb.sqlType,
+    boolean: "BOOLEAN",
+  },
+  spark: {
+    text: "STRING",
+    int4: "INT",
+    int8: "BIGINT",
+    numeric: fixedDecimals.spark.sqlType,
+    boolean: "BOOLEAN",
+  },
+} satisfies Record<Dialect, Record<SqlType, string>>;
 
-const duckdbTypes = {
-  text: "VARCHAR",
-  int4: "INTEGER",
-  int8: "BIGINT",
-  numeric: `DECIMAL(${duckdbDecimalPrecision},${duckdbDecimalScale})`,
-  boolean: "BOOLEAN",
-} satisfies Record<SqlType, string>;
-
-export function sparkTypeName(type: SqlType, path: Path = []): string {
-  if (!Object.hasOwn(sparkTypes, type))
-    fail("InvalidExpression", path, "Unknown Spark scalar type");
-  return sparkTypes[type];
+export function sqlTypeName(
+  dialect: Dialect,
+  type: SqlType,
+  path: Path = [],
+): string {
+  const types = typeNames[dialect];
+  if (!Object.hasOwn(types, type))
+    fail(
+      "InvalidExpression",
+      path,
+      `Unknown ${dialectName[dialect]} scalar type`,
+    );
+  return types[type];
 }
 
 export function cast(
@@ -64,14 +78,10 @@ export function cast(
   type: SqlType,
   path: Path,
 ): string {
-  if (dialect === "postgres")
-    return `${value}::${postgresTypeName(type, path)}`;
-  if (dialect === "duckdb") {
-    if (!Object.hasOwn(duckdbTypes, type))
-      fail("InvalidExpression", path, "Unknown DuckDB scalar type");
-    return `CAST(${value} AS ${duckdbTypes[type]})`;
-  }
-  return `CAST(${value} AS ${sparkTypeName(type, path)})`;
+  const name = sqlTypeName(dialect, type, path);
+  return dialect === "postgres"
+    ? `${value}::${name}`
+    : `CAST(${value} AS ${name})`;
 }
 
 export function marker(
@@ -99,6 +109,9 @@ export function sparkParameterName(index: number): string {
   return `p${index + 1}`;
 }
 
+const { scale } = fixedDecimals.duckdb;
+export const duckdbDecimalZero = `CAST(0 AS DECIMAL(${scale},${scale}))`;
+
 export function aggregateSql(
   dialect: Dialect,
   name: AggregateCall["name"],
@@ -110,8 +123,7 @@ export function aggregateSql(
     if (name === "avg") {
       // decimal_average keeps its input scale. Adding decimal zero widens
       // integer and low-scale inputs while preserving higher-scale decimals.
-      const zero = `CAST(0 AS DECIMAL(${duckdbDecimalScale},${duckdbDecimalScale}))`;
-      return `system.main.decimal_average(${argument} + ${zero})`;
+      return `system.main.decimal_average(${argument} + ${duckdbDecimalZero})`;
     }
     if (name === "sum" && type === "int8")
       return `CAST(system.main.sum(${argument}) AS DECIMAL(38,0))`;

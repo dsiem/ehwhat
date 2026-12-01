@@ -186,22 +186,3 @@ export function singleDomainPolicy(options: PlanOptions): boolean {
     Object.hasOwn(options, "singleDomain") && options.singleDomain === true
   );
 }
-
-export function postgresTypeName(type: SqlType, path: Path = []): string {
-  // PostgreSQL resolves these SQL type keywords to built-ins regardless of
-  // search_path. The name text needs an explicit schema.
-  switch (type) {
-    case "text":
-      return "pg_catalog.text";
-    case "int4":
-      return "int";
-    case "int8":
-      return "bigint";
-    case "numeric":
-      return "numeric";
-    case "boolean":
-      return "boolean";
-    default:
-      return fail("InvalidExpression", path, "Unknown PostgreSQL scalar type");
-  }
-}

@@ -64,7 +64,10 @@ async function materialize<A>(
 const readObjects = async (result: DuckDBResult) =>
   rowObjects(result.columnNames(), await result.getRows());
 
-function adapt(native: DuckDBConnection): Connection {
+function adapt(
+  native: DuckDBConnection,
+  usage: "statement" | "reserved",
+): Connection {
   const lease = Semaphore.makeUnsafe(1);
 
   // Finish the interrupted native operation before releasing its connection.
@@ -87,23 +90,26 @@ function adapt(native: DuckDBConnection): Connection {
         native.interrupt();
         await completed;
       });
-    });
+    }).pipe(lease.withPermit);
   }
 
   const run = (text: string, params: readonly unknown[]) =>
     native.run(text, params.length ? params.map(parameter) : undefined);
+  // An open native stream blocks its connection. Reserved connections must
+  // remain usable by other statements, including the stream consumer itself.
+  const openStreamResult =
+    usage === "reserved"
+      ? run
+      : (text: string, params: readonly unknown[]) =>
+          native.stream(text, params.map(parameter));
   const execute: Connection["execute"] = (text, params, transform) =>
-    lease.withPermit(
-      call("execute", async () => {
-        const rows = await materialize(run(text, params), readObjects);
-        return transform ? transform(rows) : rows;
-      }),
-    );
+    call("execute", async () => {
+      const rows = await materialize(run(text, params), readObjects);
+      return transform ? transform(rows) : rows;
+    });
   const executeValues: Connection["executeValues"] = (text, params) =>
-    lease.withPermit(
-      call("execute", () =>
-        materialize(run(text, params), (result) => result.getRows()),
-      ),
+    call("execute", () =>
+      materialize(run(text, params), (result) => result.getRows()),
     );
   const connection: Connection = {
     execute,
@@ -111,21 +117,18 @@ function adapt(native: DuckDBConnection): Connection {
     executeValues,
     executeValuesUnprepared: executeValues,
     executeRaw: (text, params) =>
-      lease.withPermit(
-        call(
-          "execute",
-          () => run(text, params),
-          (result) => result.closeSync(),
-        ),
+      call(
+        "execute",
+        () => run(text, params),
+        (result) => result.closeSync(),
       ),
     executeStream: (text, params, transform) =>
       Stream.unwrap(
         Effect.gen(function* () {
-          yield* lease.takeScoped(1);
           const result = yield* Effect.acquireRelease(
             call(
               "stream",
-              () => native.stream(text, params.map(parameter)),
+              () => openStreamResult(text, params),
               (result) => result.closeSync(),
             ),
             (result) => Effect.sync(() => result.closeSync()),
@@ -151,24 +154,20 @@ function adapt(native: DuckDBConnection): Connection {
   duckDBPreparers.set(connection, (text) =>
     Effect.gen(function* () {
       const statement = yield* Effect.acquireRelease(
-        lease.withPermit(
-          call(
-            "prepare",
-            () => native.prepare(text),
-            (statement) => statement.destroySync(),
-          ),
+        call(
+          "prepare",
+          () => native.prepare(text),
+          (statement) => statement.destroySync(),
         ),
         (statement) => Effect.sync(() => statement.destroySync()),
         { interruptible: true },
       );
       return (params) =>
-        lease.withPermit(
-          call("execute", () => {
-            statement.clearBindings();
-            statement.bind(params.map(parameter));
-            return materialize(statement.run(), readObjects);
-          }),
-        );
+        call("execute", () => {
+          statement.clearBindings();
+          statement.bind(params.map(parameter));
+          return materialize(statement.run(), readObjects);
+        });
     }),
   );
   return connection;
@@ -204,18 +203,21 @@ export const makeClient = (
       }),
       (instance) => Effect.sync(() => instance.closeSync()),
     );
-    const acquirer = Effect.acquireRelease(
+    const connection = Effect.acquireRelease(
       Effect.tryPromise({
         try: () => database.connect(),
         catch: (cause) => sqlError(cause, "connect"),
       }),
       (connection) => Effect.sync(() => connection.disconnectSync()),
-    ).pipe(Effect.map(adapt));
+    );
     const client = yield* SqlClient.make({
       driver: "duckdb",
       compiler,
       spanAttributes: [["db.system.name", "duckdb"]],
-      acquirer,
+      acquirer: Effect.map(connection, (native) => adapt(native, "statement")),
+      transactionAcquirer: Effect.map(connection, (native) =>
+        adapt(native, "reserved"),
+      ),
     });
     const transaction = client.withTransaction;
     const withTransaction: SqlClient.SqlClient["withTransaction"] = (effect) =>

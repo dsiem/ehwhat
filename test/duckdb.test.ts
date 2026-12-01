@@ -27,6 +27,49 @@ const setup = Effect.gen(function* () {
   return { sql, compute: Compute.make(sql, config) };
 });
 
+test("DuckDB stream consumers can use their transaction and roll back its writes", async () => {
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { sql, compute } = yield* setup;
+        yield* sql.unsafe("CREATE TABLE items (id INTEGER NOT NULL)");
+        const items = Q.source("sales", ["main", "items"], { id: Scalar.int4 });
+        const plan = yield* compute.plan(
+          Q.orderBy(Q.table(items), (row) => [Q.asc(row.id)]),
+        );
+        const transaction = sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql.unsafe("INSERT INTO items VALUES (1), (2)");
+            const first = yield* compute.stream(plan, {}).pipe(
+              Stream.take(1),
+              Stream.mapEffect(({ id }) =>
+                sql.unsafe("INSERT INTO items VALUES ($1) RETURNING id", [
+                  id + 2,
+                ]),
+              ),
+              Stream.runCollect,
+              Effect.timeout("5 seconds"),
+            );
+            assert.deepEqual(first, [[{ id: 3 }]]);
+            const reads = yield* Effect.all(
+              [
+                Stream.runCollect(compute.stream(plan, {})),
+                compute.execute(plan, {}),
+              ],
+              { concurrency: "unbounded" },
+            );
+            assert.deepEqual(reads[0], [{ id: 1 }, { id: 2 }, { id: 3 }]);
+            assert.deepEqual(reads[1], reads[0]);
+            return yield* Effect.fail("rollback requested");
+          }),
+        );
+        assert.equal(yield* Effect.flip(transaction), "rollback requested");
+        assert.deepEqual(yield* compute.execute(plan, {}), []);
+      }),
+    ),
+  );
+});
+
 test("DuckDB runs the parameterized leaderboard through the compute layer, stream and prepared handle", async () => {
   const layer = Compute.layer(Reports, config).pipe(
     Layer.provide(Layer.effect(SqlClient.SqlClient, makeClient())),
@@ -156,7 +199,7 @@ test("DuckDB returning inserts commit only after cardinality and decoding succee
       Effect.gen(function* () {
         const { sql, compute } = yield* setup;
         yield* sql.unsafe(
-          'CREATE TABLE "people""list" (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL)',
+          `CREATE TABLE "people""list" (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL DEFAULT 'anonymous')`,
         );
         const plan = yield* compute.plan(returning);
         assert.ok(
@@ -199,6 +242,17 @@ test("DuckDB returning inserts commit only after cardinality and decoding succee
           yield* compute.run(Q.orderBy(both, (r) => [Q.asc(r.name)])),
           [{ name: "Mei" }, { name: "Ravi" }],
         );
+        const partial = Q.take(
+          Q.values({ id: Scalar.int4 }, [{ id: 3 }]),
+          Q.param("limit", Scalar.int8),
+        );
+        const insert = yield* compute.plan(
+          Q.insertInto(names, partial, (r) => r),
+        );
+        assert.deepEqual(yield* compute.exactlyOne(insert, { limit: 1n }), {
+          id: 3,
+          name: "anonymous",
+        });
       }),
     ),
   );

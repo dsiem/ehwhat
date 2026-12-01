@@ -1,8 +1,9 @@
 import { Effect } from "effect";
 import type { CatalogError } from "./catalog.js";
 import {
-  CardinalityError,
+  type CardinalityError,
   type ClosedRead,
+  decodeExactlyOne,
   type ExecutionError,
   makePlans,
   type RunInput,
@@ -105,12 +106,9 @@ export function make<const Target extends string, E>(
       Effect.flatMap(planDynamic(query), (plan) => execute(plan, input)),
     execute,
     exactlyOne: (plan, input) =>
-      Effect.gen(function* () {
-        const { rows, decode } = yield* submit(plan, input, "read");
-        if (rows.length !== 1)
-          return yield* new CardinalityError({ actual: rows.length });
-        return yield* decode(rows[0]);
-      }),
+      Effect.flatMap(submit(plan, input, "read"), ({ rows, decode }) =>
+        decodeExactlyOne(rows, decode),
+      ),
     write: (plan, input) => Effect.asVoid(submit(plan, input, "command")),
   };
 }

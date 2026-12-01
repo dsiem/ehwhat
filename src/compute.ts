@@ -18,9 +18,10 @@ import {
   type PostgresTarget,
   type PlanningError,
 } from "./planner.js";
-import { validateCatalog, type CatalogError } from "./catalog.js";
+import type { CatalogError } from "./catalog.js";
+import { validateCatalog } from "./sql-client-catalog.js";
 import { prepareDuckDB } from "./duckdb-connection.js";
-import { postgresTypeName } from "./planner-contracts.js";
+import { sqlTypeName } from "./sql-dialect.js";
 import {
   type Command,
   type Input,
@@ -33,9 +34,10 @@ import {
 
 export { CardinalityError, ExecutionError } from "./compute-plans.js";
 import {
-  CardinalityError,
+  type CardinalityError,
   type ClosedRead,
   type ClosedStatement,
+  decodeExactlyOne,
   ExecutionError,
   invalid,
   makePlans,
@@ -134,7 +136,7 @@ function preparePostgres(
           .pipe(Effect.orDie),
     );
     const types = compiled.arguments.map((arg) =>
-      postgresTypeName(arg.column.sqlType),
+      sqlTypeName("postgres", arg.column.sqlType),
     );
     const argumentsSql = types
       .map((type, i) => `pg_catalog.quote_nullable($${i + 1}::${type})`)
@@ -251,14 +253,7 @@ export function make<
         yield* sql.unsafe(program.sql, args);
       }),
     execute: executeRows,
-    exactlyOne: (plan, input) =>
-      consume(plan, input, (rows, decodeRow) =>
-        Effect.gen(function* () {
-          if (rows.length !== 1)
-            return yield* new CardinalityError({ actual: rows.length });
-          return yield* decodeRow(rows[0]);
-        }),
-      ),
+    exactlyOne: (plan, input) => consume(plan, input, decodeExactlyOne),
     stream: (plan, input) =>
       Stream.unwrap(
         Effect.gen(function* () {

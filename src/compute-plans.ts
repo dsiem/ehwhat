@@ -9,6 +9,7 @@ import {
   type SourceAssumption,
 } from "./planner.js";
 import type { Fields } from "./ir.js";
+import { dialectName, sqlTypeName } from "./sql-dialect.js";
 import { encodeFixedDecimal, numericKey, numericPattern } from "./numeric.js";
 import {
   isStatement,
@@ -34,6 +35,15 @@ export class ExecutionError extends Data.TaggedError("ExecutionError")<{
 export class CardinalityError extends Data.TaggedError("CardinalityError")<{
   readonly actual: number;
 }> {}
+
+export function decodeExactlyOne<A, E, R>(
+  rows: readonly object[],
+  decodeRow: (row: unknown) => Effect.Effect<A, E, R>,
+): Effect.Effect<A, E | CardinalityError, R> {
+  return rows.length === 1
+    ? decodeRow(rows[0])
+    : Effect.fail(new CardinalityError({ actual: rows.length }));
+}
 
 export type SqlValue = string | number | boolean | null;
 
@@ -106,6 +116,7 @@ const encode = (compiled: CompiledQuery, input: unknown) =>
   Effect.gen(function* () {
     if (typeof input !== "object" || input === null)
       return yield* Effect.fail(invalid("Parameters must be an object"));
+    const { dialect } = compiled.explanation;
     const values = yield* Effect.forEach(compiled.arguments, (arg) => {
       if (arg._tag === "Param" && !Object.hasOwn(input, arg.name))
         return Effect.fail(invalid(`Missing parameter ${arg.name}`));
@@ -127,26 +138,21 @@ const encode = (compiled: CompiledQuery, input: unknown) =>
             );
           }
           if (
-            compiled.explanation.dialect !== "postgres" &&
+            dialect !== "postgres" &&
             arg.column.sqlType === "numeric" &&
             typeof encoded === "string"
           ) {
-            const decimal = encodeFixedDecimal(
-              encoded,
-              compiled.explanation.dialect,
-            );
+            const decimal = encodeFixedDecimal(encoded, dialect);
             return decimal === undefined
               ? Effect.fail(
                   invalid(
-                    compiled.explanation.dialect === "spark"
-                      ? "Value must fit Spark DECIMAL(38,18) exactly"
-                      : "Value must fit DuckDB DECIMAL(28,9) exactly",
+                    `Value must fit ${dialectName[dialect]} ${sqlTypeName(dialect, "numeric")} exactly`,
                   ),
                 )
               : Effect.succeed(decimal);
           }
           if (
-            compiled.explanation.dialect === "spark" &&
+            dialect === "spark" &&
             arg.nonnegative &&
             Number(encoded) > 2147483647
           ) {

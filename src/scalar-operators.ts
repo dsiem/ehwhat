@@ -5,9 +5,9 @@ import {
   type ScalarOperator,
   type SqlType,
 } from "./ir.js";
-import { duckdbDecimalScale } from "./numeric.js";
+import { fixedDecimals } from "./numeric.js";
 import type { Dialect } from "./planner-contracts.js";
-import { alignDuckDBDecimal } from "./sql-dialect.js";
+import { alignDuckDBDecimal, duckdbDecimalZero } from "./sql-dialect.js";
 import * as Scalar from "./scalar.js";
 
 type Operator = ScalarOperator | "eq";
@@ -55,9 +55,8 @@ function binary(
         if (symbol === "/" && resultType === "numeric") {
           // decimal_division needs room for the denominator's scale plus
           // the result scale, including when a SUM exposes 38-digit storage.
-          const zero = `CAST(0 AS DECIMAL(${duckdbDecimalScale},${duckdbDecimalScale}))`;
-          const numerator = `${left} + (${right} * ${zero})`;
-          return `system.main.decimal_division(${numerator}, ${right}, ${duckdbDecimalScale})`;
+          const numerator = `${left} + (${right} * ${duckdbDecimalZero})`;
+          return `system.main.decimal_division(${numerator}, ${right}, ${fixedDecimals.duckdb.scale})`;
         }
         if (symbol === "/") return `(${left} // ${right})`;
       }

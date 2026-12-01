@@ -217,6 +217,12 @@ test("catalog evidence comes from the connected database", async () => {
           ),
         );
         assert.equal(badColumn._tag, "CatalogError");
+        const wrongType = yield* Effect.flip(
+          compute.plan(
+            Q.table(Q.source("commerce", table, { id: Scalar.text })),
+          ),
+        );
+        assert.match(wrongType.message, /Column id must be text NOT NULL/);
         const absent = yield* Effect.flip(
           compute.plan(
             Q.table(

@@ -96,6 +96,15 @@ test("the public Spark compute executes fixtures, providers and table writes on 
         yield* compute.plan(Q.insertInto(ledger, fixture)),
         {},
       );
+      const partial = Q.values({ name: Scalar.text }, [{ name: "partial" }]);
+      yield* compute.write(
+        yield* compute.plan(Q.insertInto(ledger, partial)),
+        {},
+      );
+      const inserted = Q.where(Q.table(ledger), (r) => Q.eq(r.name, name));
+      assert.deepEqual(yield* compute.run(inserted, { name: "partial" }), [
+        { name: "partial", amount: null },
+      ]);
       const plan = yield* compute.plan(
         Q.provide(report, Provider.bind(Ledger, Q.table(ledger))),
       );
@@ -128,9 +137,15 @@ test("the public Spark compute executes fixtures, providers and table writes on 
       const combined = Q.except(Q.union(ids, other), Q.intersect(ids, other));
       const top = Q.take(
         Q.orderBy(combined, (r) => [Q.desc(r.id)]),
-        Q.param("limit", Scalar.int4),
+        Q.param("limit", Scalar.int8),
       );
-      assert.deepEqual(yield* compute.run(top, { limit: 1 }), [{ id: 5 }]);
+      assert.deepEqual(yield* compute.run(top, { limit: 1n }), [{ id: 5 }]);
+      const limitError = yield* Effect.flip(
+        compute.run(top, { limit: 2_147_483_648n }),
+      );
+      assert.ok(
+        limitError._tag === "ExecutionError" && limitError.reason === "Input",
+      );
 
       const grouped = Q.groupCount(
         Q.where(other, (r) =>
