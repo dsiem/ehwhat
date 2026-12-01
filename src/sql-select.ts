@@ -1,5 +1,6 @@
 import type { Fields, JoinKind, SetOperator } from "./ir.js";
 import { fail, type Dialect, type Path } from "./planner-contracts.js";
+import type { Steps } from "./planner-traversal.js";
 import { alignDuckDBDecimal, cast, identifier } from "./sql-dialect.js";
 
 export interface Value {
@@ -26,6 +27,17 @@ export interface Select {
   };
   readonly order: readonly Sort<Value>[];
   readonly limit?: string;
+}
+
+export type BuildSelect = () => Steps<Select>;
+
+export function mapSelect(
+  build: BuildSelect,
+  apply: (input: Select) => Select,
+): BuildSelect {
+  return function* () {
+    return apply(yield build());
+  };
 }
 
 export function scan(dialect: Dialect, from: string, columns: Columns): Select {
@@ -185,15 +197,17 @@ export function distinctRows(
   );
 }
 
-export function combineRows(
+export function* combineRows(
   operator: SetOperator,
   fields: Fields,
-  left: Select,
-  right: Select,
+  left: BuildSelect,
+  right: BuildSelect,
   alias: () => string,
-): Select {
-  const lhs = derived(left, alias);
-  const rhs = derived(right, alias);
+): Steps<Select> {
+  const leftInput = yield left();
+  const rightInput = yield right();
+  const lhs = derived(leftInput, alias);
+  const rhs = derived(rightInput, alias);
   const { labels, items } = outputColumns(lhs, Object.keys(fields));
   const rightItems = outputColumns(rhs, Object.keys(fields)).items;
   if (
@@ -331,30 +345,30 @@ export function groupRows(
   };
 }
 
-export function joinRows(
+export function* joinRows(
   kind: JoinKind,
-  left: () => Select,
-  right: () => Select,
+  left: BuildSelect,
+  right: BuildSelect,
   predicate: (left: Columns, right: Columns) => Value,
   projection: (left: Columns, right: Columns) => Columns,
   alias: () => string,
-): Select {
-  const leftQuery = left();
+): Steps<Select> {
+  const leftQuery = yield left();
   let lhs: Select;
   let rhs: Select;
   let match = "";
   if (kind === "full" && leftQuery.dialect === "postgres") {
     const leftInput = fullJoinInput(leftQuery, alias);
-    const rightInput = fullJoinInput(right(), alias);
+    const rightInput = fullJoinInput(yield right(), alias);
     lhs = leftInput.query;
     rhs = rightInput.query;
     match = `${leftInput.match} OPERATOR(pg_catalog.=) ${rightInput.match}`;
   } else if (kind === "inner") {
     lhs = inputFor(leftQuery, "Join", alias);
-    rhs = inputFor(right(), "Join", alias);
+    rhs = inputFor(yield right(), "Join", alias);
   } else {
     lhs = derived(leftQuery, alias);
-    rhs = derived(right(), alias);
+    rhs = derived(yield right(), alias);
   }
   const condition = predicate(lhs.columns, rhs.columns).sql;
   const on = match ? `${match} AND (${condition})` : condition;

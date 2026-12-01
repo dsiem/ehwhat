@@ -1,17 +1,16 @@
 import type { RelNode } from "./ir.js";
 import type { DefinitionOrigin, Path } from "./planner-contracts.js";
-import { stored, type Select } from "./sql-select.js";
-
-type Build = () => Select;
+import { completed, evaluate } from "./planner-traversal.js";
+import { stored, type BuildSelect } from "./sql-select.js";
 
 interface Definition {
   readonly uses: [Path, ...Path[]];
-  build: Build;
+  build: BuildSelect;
 }
 
 export class SharedDefinitions<
   S extends object,
-  R extends { readonly build: Build },
+  R extends { readonly build: BuildSelect },
 > {
   private readonly scopes = new Map<
     S,
@@ -30,7 +29,12 @@ export class SharedDefinitions<
       build: result.build,
       uses: [path],
     };
-    const reference = { ...result, build: () => definition.build() };
+    const reference = {
+      ...result,
+      build: function* () {
+        return yield definition.build();
+      } satisfies BuildSelect,
+    };
     let entries = this.scopes.get(scope);
     if (!entries) {
       entries = new Map();
@@ -54,9 +58,9 @@ export class SharedDefinitions<
     for (const definition of this.completed) {
       if (definition.uses.length < 2) continue;
       const name = `rel${clauses.length}`;
-      const source = stored(definition.build());
+      const source = stored(evaluate(definition.build()));
       clauses.push(`${name} AS (${source.sql})`);
-      definition.build = () => source.read(name, alias());
+      definition.build = () => completed(source.read(name, alias()));
       origins.push({ name, path: definition.uses[0], uses: definition.uses });
     }
     const sql = statement(clauses);

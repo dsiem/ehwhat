@@ -15,6 +15,7 @@ import {
   marker,
 } from "./sql-dialect.js";
 import { SharedDefinitions } from "./shared-definitions.js";
+import { completed, evaluate, type Steps } from "./planner-traversal.js";
 import {
   columnValue,
   combineRows,
@@ -30,8 +31,9 @@ import {
   selectList,
   statement,
   takeRows,
+  mapSelect,
+  type BuildSelect,
   type Columns,
-  type Select,
   type Value,
 } from "./sql-select.js";
 import type {
@@ -79,6 +81,7 @@ import {
   declaredKeys,
   explainKeys,
   limitedCardinality,
+  unionKeys,
   projectKeys,
   type KeyEvidence,
   upperOne,
@@ -125,7 +128,7 @@ interface RelationFacts {
 interface RelationSql extends RelationFacts {
   // Bind slots and facts are fixed during planning. Build the SELECT once
   // every consumer is known, so a shared input can refer to its CTE.
-  readonly build: () => Select;
+  readonly build: BuildSelect;
 }
 
 type Scope = readonly (readonly [
@@ -133,13 +136,15 @@ type Scope = readonly (readonly [
   fields: Fields,
   mode?: "aggregate",
 ])[];
-type ValueSql = (...rows: (Columns | undefined)[]) => Value;
+type ValueSql<A = Value> = (...rows: (Columns | undefined)[]) => A;
 
 interface ScopedBinding {
   readonly binding: Binding;
   readonly parent: ProviderScope;
   readonly localIds: ReadonlySet<symbol>;
 }
+
+type PlanningSteps = Steps<RelationSql>;
 
 type Provide = Extract<RelNode, { _tag: "Provide" }>;
 
@@ -150,9 +155,10 @@ class ProviderScope {
   ) {}
 }
 
-interface ScalarSql extends ColumnStorage {
-  readonly value: ValueSql;
+interface ScalarSql<A = Value> extends ColumnStorage {
+  readonly value: ValueSql<A>;
 }
+type ScalarPlan = ScalarSql<Steps<Value>>;
 
 interface ParameterUse extends ParameterOrigin {
   readonly id: symbol;
@@ -209,7 +215,7 @@ class Compiler {
     const relation =
       operation._tag === "Insert"
         ? this.insert(operation)
-        : this.read(this.relation(operation, this.rootScope, []));
+        : this.read(evaluate(this.plan(operation, this.rootScope, [])));
 
     if (
       singleDomain &&
@@ -377,6 +383,18 @@ class Compiler {
     path: Path,
     nonnegative = false,
   ): ScalarSql {
+    const plan = evaluate(
+      this.planScalar(expression, scope, path, nonnegative),
+    );
+    return { ...plan, value: (...rows) => evaluate(plan.value(...rows)) };
+  }
+
+  private *planScalar(
+    expression: Expression,
+    scope: Scope,
+    path: Path,
+    nonnegative = false,
+  ): Steps<ScalarPlan> {
     switch (expression._tag) {
       case "Column": {
         const index = scope.findIndex(
@@ -393,21 +411,22 @@ class Compiler {
           );
         }
         return {
-          value: (...rows) => columnValue(rows[index], expression.name, path),
+          value: (...rows) =>
+            completed(columnValue(rows[index], expression.name, path)),
           sqlType: column.sqlType,
           nullable: column.nullable,
           representation: column.representation,
         };
       }
       case "AggregateCall":
-        return this.aggregateCall(expression, scope, path);
+        return yield* this.aggregateCall(expression, scope, path);
       case "Param":
       case "Literal": {
         const sql = this.argument(expression, path, nonnegative);
-        return { ...expression.column, value: () => ({ sql }) };
+        return { ...expression.column, value: () => completed({ sql }) };
       }
       case "Reinterpret": {
-        const input = this.scalar(
+        const input = yield this.planScalar(
           expression.expression,
           scope,
           [...path, "Reinterpret"],
@@ -423,58 +442,57 @@ class Compiler {
         }
         return { value: input.value, sqlType, nullable, representation };
       }
-      case "Eq": {
-        const left = this.scalar(expression.left, scope, [...path, "Eq.left"]);
-        const right = this.scalar(expression.right, scope, [
-          ...path,
-          "Eq.right",
-        ]);
-        const issue = operatorIssue("eq", [left, right]);
-        if (issue) return fail("InvalidExpression", path, issue);
-        return {
-          ...operatorOutput("eq", [left, right]),
-          value: (...rows) => ({
-            sql: operatorSql(
-              "eq",
-              [left.value(...rows).sql, right.value(...rows).sql],
-              this.dialect,
-              "boolean",
-            ),
-          }),
-        };
-      }
+      case "Eq":
       case "ScalarCall": {
-        const operands = expression.args.map((argument, index) =>
-          this.scalar(argument, scope, [
-            ...path,
-            expression.operator,
-            String(index),
-          ]),
-        );
-        const issue = operatorIssue(expression.operator, operands);
+        const operator = expression._tag === "Eq" ? "eq" : expression.operator;
+        const operands: ScalarPlan[] = [];
+        if (expression._tag === "Eq") {
+          operands.push(
+            yield this.planScalar(expression.left, scope, [...path, "Eq.left"]),
+          );
+          operands.push(
+            yield this.planScalar(expression.right, scope, [
+              ...path,
+              "Eq.right",
+            ]),
+          );
+        } else {
+          for (const [index, arg] of expression.args.entries()) {
+            operands.push(
+              yield this.planScalar(arg, scope, [
+                ...path,
+                operator,
+                String(index),
+              ]),
+            );
+          }
+        }
+        const issue = operatorIssue(operator, operands);
         if (issue) return fail("InvalidExpression", path, issue);
-        const output = operatorOutput(expression.operator, operands);
+        const output = operatorOutput(operator, operands);
+        const { dialect } = this;
         return {
           ...output,
-          value: (...rows) => ({
-            sql: operatorSql(
-              expression.operator,
-              operands.map((value) => value.value(...rows).sql),
-              this.dialect,
-              output.sqlType,
-            ),
-          }),
+          value: function* (...rows) {
+            const values: string[] = [];
+            for (const operand of operands)
+              values.push((yield operand.value(...rows)).sql);
+            return {
+              sql: operatorSql(operator, values, dialect, output.sqlType),
+            };
+          },
         };
       }
       case "IsNull": {
-        const input = this.scalar(expression.expression, scope, [
+        const input = yield this.planScalar(expression.expression, scope, [
           ...path,
           "IsNull",
         ]);
         return {
-          value: (...rows) => ({
-            sql: `(${input.value(...rows).sql} IS NULL)`,
-          }),
+          value: function* (...rows) {
+            const value = yield input.value(...rows);
+            return { sql: `(${value.sql} IS NULL)` };
+          },
           sqlType: "boolean",
           representation: "boolean",
           nullable: false,
@@ -483,11 +501,11 @@ class Compiler {
     }
   }
 
-  private aggregateCall(
+  private *aggregateCall(
     call: Extract<Expression, { _tag: "AggregateCall" }>,
     scope: Scope,
     path: Path,
-  ): ScalarSql {
+  ): Steps<ScalarPlan> {
     const index = scope.findIndex(
       ([binder, , mode]) => mode === "aggregate" && binder === call.scope,
     );
@@ -500,19 +518,16 @@ class Compiler {
       );
     const argument =
       call.argument &&
-      this.scalar(
+      (yield this.planScalar(
         call.argument.expression,
         [[call.argument.binder, entry[1]]],
         [...path, call.name],
-      );
-    const value: ValueSql = (...rows) => ({
-      sql: aggregateSql(
-        this.dialect,
-        call.name,
-        argument ? argument.value(rows[index]).sql : "*",
-        argument?.sqlType,
-      ),
-    });
+      ));
+    const { dialect } = this;
+    const value: ScalarPlan["value"] = function* (...rows) {
+      const sql = argument ? (yield argument.value(rows[index])).sql : "*";
+      return { sql: aggregateSql(dialect, call.name, sql, argument?.sqlType) };
+    };
     switch (call.name) {
       case "count":
         return {
@@ -596,7 +611,7 @@ class Compiler {
     return {
       ...relation,
       statement: () => {
-        const query = relation.build();
+        const query = evaluate(relation.build());
         return statement(
           query,
           resultItems(this.dialect, relation.fields, query.columns, ["result"]),
@@ -605,49 +620,54 @@ class Compiler {
     };
   }
 
-  private relation(
+  private *plan(
     node: RelNode,
     providers: ProviderScope,
     origin: Path,
-  ): RelationSql {
+  ): PlanningSteps {
     const path = [...origin, node._tag];
     const cached = this.definitions.lookup(node, providers, path);
     if (cached) return cached;
     const before = this.perUseOperations;
-    const result = this.lower(node, providers, path);
+    const result = yield* this.lower(node, providers, path);
     if (this.perUseOperations !== before) return result;
     return this.definitions.remember(node, providers, path, result);
   }
 
-  private lower(
+  private *lower(
     node: RelNode,
     providers: ProviderScope,
     path: Path,
-  ): RelationSql {
+  ): PlanningSteps {
     const fields = node.fields;
     switch (node._tag) {
       case "From":
-        return this.logical(node, providers, path);
+        return yield* this.logical(node, providers, path);
       case "Table":
         return this.table(node.source, path);
       case "Values":
         return this.values(node, path);
       case "Join":
-        return this.join(node, providers, path);
+        return yield* this.join(node, providers, path);
       case "Distinct": {
         this.require("distinct", path);
-        const input = this.relation(node.input, providers, path);
+        const input = yield this.plan(node.input, providers, path);
         return {
           fields,
           order: "none",
           ...distinctFacts(fields, input),
-          build: () => distinctRows(input.build(), fields, this.alias),
+          build: mapSelect(input.build, (query) =>
+            distinctRows(query, fields, this.alias),
+          ),
         };
       }
       case "Set": {
         this.require(node.operator, path);
-        const left = this.relation(node.left, providers, [...path, "left"]);
-        const right = this.relation(node.right, providers, [...path, "right"]);
+        const left = yield this.plan(node.left, providers, [...path, "left"]);
+        const right = yield this.plan(node.right, providers, [
+          ...path,
+          "right",
+        ]);
         const issue = validateSetOperands(
           node.operator,
           left.fields,
@@ -662,17 +682,17 @@ class Compiler {
             combineRows(
               node.operator,
               fields,
-              left.build(),
-              right.build(),
+              left.build,
+              right.build,
               this.alias,
             ),
         };
       }
       case "GroupCount":
       case "Aggregate":
-        return this.aggregate(node, providers, path);
+        return yield* this.aggregate(node, providers, path);
       case "Where": {
-        const input = this.relation(node.input, providers, path);
+        const input = yield this.plan(node.input, providers, path);
         const scope: Scope = [[node.binder, input.fields]];
         const condition = this.predicate(node.predicate, scope, [
           ...path,
@@ -680,12 +700,14 @@ class Compiler {
         ]);
         return {
           ...input,
-          build: () => filterRows(input.build(), condition, this.alias),
+          build: mapSelect(input.build, (query) =>
+            filterRows(query, condition, this.alias),
+          ),
           cardinality: dropExistence(input.cardinality),
         };
       }
       case "Select": {
-        const input = this.relation(node.input, providers, path);
+        const input = yield this.plan(node.input, providers, path);
         const scope: Scope = [[node.binder, input.fields]];
         const projection = this.projections(
           fields,
@@ -696,13 +718,15 @@ class Compiler {
         return {
           ...input,
           fields,
-          build: () => projectRows(input.build(), projection, this.alias),
+          build: mapSelect(input.build, (query) =>
+            projectRows(query, projection, this.alias),
+          ),
           keys: projectKeys(input.keys, node.binder, node.projection),
         };
       }
       case "Order": {
         this.require("order", path);
-        const input = this.relation(node.input, providers, path);
+        const input = yield this.plan(node.input, providers, path);
         if (!node.order.length) return input;
         const scope: Scope = [[node.binder, input.fields]];
         const sorts = node.order.map(({ expression, direction }, index) => ({
@@ -719,24 +743,28 @@ class Compiler {
         return {
           ...input,
           order: total ? "total" : "partial",
-          build: () => orderRows(input.build(), sorts, this.alias),
+          build: mapSelect(input.build, (query) =>
+            orderRows(query, sorts, this.alias),
+          ),
         };
       }
       case "Take": {
         this.require("take", path);
-        const input = this.relation(node.input, providers, path);
+        const input = yield this.plan(node.input, providers, path);
         const limit = this.limit(node.limit, [...path, "limit"]);
         // Separate unordered or tied limits may choose different subsets.
         if (!upperOne(input.cardinality) && input.order !== "total")
           this.perUseOperations++;
         return {
           ...input,
-          build: () => takeRows(input.build(), limit, this.alias),
+          build: mapSelect(input.build, (query) =>
+            takeRows(query, limit, this.alias),
+          ),
           cardinality: limitedCardinality(input.cardinality, node.limit),
         };
       }
       case "Provide":
-        return this.relation(
+        return yield this.plan(
           node.input,
           this.providerScope(node, providers, path),
           path,
@@ -790,11 +818,11 @@ class Compiler {
       : value;
   }
 
-  private logical(
+  private *logical(
     node: Extract<RelNode, { _tag: "From" }>,
     providers: ProviderScope,
     path: Path,
-  ): RelationSql {
+  ): PlanningSteps {
     const { relation } = node;
     const origin = [...path, relation.name];
     this.registerRelation(relation, origin);
@@ -834,7 +862,7 @@ class Compiler {
 
     this.bindings.push({ relation: relation.name, path: origin });
     this.activeBindings.add(scoped);
-    const input = this.relation(
+    const input = yield this.plan(
       scoped.binding.implementation,
       scoped.parent,
       origin,
@@ -865,8 +893,7 @@ class Compiler {
     return {
       ...input,
       fields: node.fields,
-      build: () => {
-        const query = input.build();
+      build: mapSelect(input.build, (query) => {
         const fields = Object.keys(node.fields);
         if (fields.length === query.columns.size) return query;
         return projectRows(
@@ -880,10 +907,10 @@ class Compiler {
             ),
           this.alias,
         );
-      },
+      }),
       keys:
         upperOne(input.cardinality) && relation.keys.length
-          ? (aliases) => [...input.keys(aliases), ...extra(aliases)]
+          ? unionKeys(input.keys, extra)
           : input.keys,
       cardinality: input.cardinality,
     };
@@ -910,10 +937,12 @@ class Compiler {
     return {
       build: () => {
         const alias = this.alias();
-        return scan(
-          this.dialect,
-          `${table} ${alias}`,
-          this.tableColumns(fields, alias, path),
+        return completed(
+          scan(
+            this.dialect,
+            `${table} ${alias}`,
+            this.tableColumns(fields, alias, path),
+          ),
         );
       },
       fields,
@@ -982,10 +1011,12 @@ class Compiler {
     return {
       build: () => {
         const alias = this.alias();
-        return scan(
-          this.dialect,
-          `(${source}) ${alias}(${names})`,
-          references(alias, labels),
+        return completed(
+          scan(
+            this.dialect,
+            `(${source}) ${alias}(${names})`,
+            references(alias, labels),
+          ),
         );
       },
       fields: node.fields,
@@ -1000,14 +1031,14 @@ class Compiler {
     };
   }
 
-  private join(
+  private *join(
     node: Extract<RelNode, { _tag: "Join" }>,
     providers: ProviderScope,
     path: Path,
-  ): RelationSql {
+  ): PlanningSteps {
     this.require(node.kind === "inner" ? "join" : "outerJoin", path);
-    const left = this.relation(node.left, providers, [...path, "left"]);
-    const right = this.relation(node.right, providers, [...path, "right"]);
+    const left = yield this.plan(node.left, providers, [...path, "left"]);
+    const right = yield this.plan(node.right, providers, [...path, "right"]);
     const scope: Scope = [
       [node.leftBinder, left.fields],
       [node.rightBinder, right.fields],
@@ -1044,13 +1075,13 @@ class Compiler {
     };
   }
 
-  private aggregate(
+  private *aggregate(
     node: Extract<RelNode, { _tag: "Aggregate" | "GroupCount" }>,
     providers: ProviderScope,
     path: Path,
-  ): RelationSql {
+  ): PlanningSteps {
     this.require(node._tag === "GroupCount" ? "groupCount" : "aggregate", path);
-    const input = this.relation(node.input, providers, path);
+    const input = yield this.plan(node.input, providers, path);
     const group = this.projections(
       node.keyFields,
       node.group,
@@ -1067,7 +1098,9 @@ class Compiler {
       path,
     );
     return {
-      build: () => groupRows(input.build(), group, projection, this.alias),
+      build: mapSelect(input.build, (query) =>
+        groupRows(query, group, projection, this.alias),
+      ),
       fields: node.fields,
       order: "none",
       keys: projectKeys(
@@ -1090,10 +1123,9 @@ class Compiler {
     }
     this.require("insert", path);
     const table = this.source(operation.target, "write", [...path, "target"]);
-    const input = this.relation(operation.input, this.rootScope, [
-      ...path,
-      "input",
-    ]);
+    const input = evaluate(
+      this.plan(operation.input, this.rootScope, [...path, "input"]),
+    );
     const fields = operation.target.fields;
     const keys = Object.keys(input.fields);
     if (keys.length === 0) {
@@ -1116,7 +1148,7 @@ class Compiler {
       return identifier(this.dialect, name, [...path, name]);
     });
     const insert = (target: string) => {
-      const query = input.build();
+      const query = evaluate(input.build());
       const items = keys.map((name, index) => {
         const value = columnValue(query.columns, name, path).sql;
         return this.dialect === "duckdb" && fields[name]?.sqlType === "numeric"

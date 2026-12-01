@@ -8,6 +8,7 @@ import type {
   RelNode,
 } from "./ir.js";
 import { fail, type Cardinality, type Path } from "./planner-contracts.js";
+import { completed, evaluate, type Steps } from "./planner-traversal.js";
 import * as Scalar from "./scalar.js";
 
 export function fieldAt(fields: Fields, name: string): Column | undefined {
@@ -35,7 +36,7 @@ export function checkKeys(keys: Keys, fields: Fields, path: Path): void {
 
 // Each request maps available input fields to the output names that can witness
 // uniqueness. A projection can thus expose any alias requested by its consumer.
-export type KeyEvidence = (aliases: ReadonlyMap<string, string>) => Keys;
+export type KeyEvidence = (aliases: ReadonlyMap<string, string>) => Steps<Keys>;
 
 function namesOf(fields: Iterable<string>): ReadonlyMap<string, string> {
   return new Map(Array.from(fields, (field) => [field, field]));
@@ -54,26 +55,28 @@ function minimalKeys(keys: Keys): Keys {
 export function declaredKeys(keys: Keys): KeyEvidence {
   const minimal = minimalKeys(keys);
   return (aliases) =>
-    minimal.flatMap((key) => {
-      const names: string[] = [];
-      for (const field of key) {
-        const alias = aliases.get(field);
-        if (alias === undefined) return [];
-        names.push(alias);
-      }
-      return [names];
-    });
+    completed(
+      minimal.flatMap((key) => {
+        const names: string[] = [];
+        for (const field of key) {
+          const alias = aliases.get(field);
+          if (alias === undefined) return [];
+          names.push(alias);
+        }
+        return [names];
+      }),
+    );
 }
 
 export function hasKey(
   evidence: KeyEvidence,
   fields: readonly string[],
 ): boolean {
-  return evidence(namesOf(fields)).length > 0;
+  return evaluate(evidence(namesOf(fields))).length > 0;
 }
 
 export function explainKeys(evidence: KeyEvidence, fields: Fields): Keys {
-  return minimalKeys(evidence(namesOf(Object.keys(fields))));
+  return minimalKeys(evaluate(evidence(namesOf(Object.keys(fields)))));
 }
 
 export function storageExpression(expression: Expression) {
@@ -100,14 +103,20 @@ function throughAliases(
   evidence: KeyEvidence,
   origins: ReadonlyMap<string, string>,
 ): KeyEvidence {
-  return (aliases) => {
+  return function* (aliases) {
     const inputs = new Map<string, string>();
     for (const [name, alias] of aliases) {
       const origin = origins.get(name);
       if (origin !== undefined && !inputs.has(origin))
         inputs.set(origin, alias);
     }
-    return inputs.size ? evidence(inputs) : [];
+    return inputs.size ? yield evidence(inputs) : [];
+  };
+}
+
+export function unionKeys(left: KeyEvidence, right: KeyEvidence): KeyEvidence {
+  return function* (aliases) {
+    return [...(yield left(aliases)), ...(yield right(aliases))];
   };
 }
 
@@ -134,7 +143,7 @@ export function groupedKeys(
     origins,
   );
   const projected = projectKeys(input, binder, group);
-  return (aliases) => [...projected(aliases), ...tuple(aliases)];
+  return unionKeys(projected, tuple);
 }
 
 function joinedFields(expression: Expression, binder: symbol): string[] {
@@ -183,26 +192,36 @@ export function joinKeys(
     hasKey(left.keys, joinedFields(node.on, node.leftBinder));
   const leftKeys = projectKeys(left.keys, node.leftBinder, node.projection);
   const rightKeys = projectKeys(right.keys, node.rightBinder, node.projection);
-  return (aliases) => {
+  // Consumers of nested joins often ask for the same key witnesses. Keep the
+  // latest reply, including alias order since it chooses the first witness.
+  let previous: { request: string; keys: Keys } | undefined;
+  const find: KeyEvidence = function* (aliases) {
     if (node.kind === "full") {
-      if (left.cardinality === "zero") return rightKeys(aliases);
-      if (right.cardinality === "zero") return leftKeys(aliases);
+      if (left.cardinality === "zero") return yield rightKeys(aliases);
+      if (right.cardinality === "zero") return yield leftKeys(aliases);
       return [];
     }
     const preserveLeft = node.kind !== "right" && keepsLeft;
     const preserveRight = node.kind !== "left" && keepsRight;
     if (preserveLeft || preserveRight) {
       return [
-        ...(preserveLeft ? leftKeys(aliases) : []),
-        ...(preserveRight ? rightKeys(aliases) : []),
+        ...(preserveLeft ? yield leftKeys(aliases) : []),
+        ...(preserveRight ? yield rightKeys(aliases) : []),
       ];
     }
     // One pair witnesses the requested fields. Enumerating all pairs would
     // expand the product of candidate keys at every many-to-many join.
-    const leftKey = leftKeys(aliases)[0];
+    const leftKey = (yield leftKeys(aliases))[0];
     if (!leftKey) return [];
-    const rightKey = rightKeys(aliases)[0];
+    const rightKey = (yield rightKeys(aliases))[0];
     return rightKey ? [[...leftKey, ...rightKey]] : [];
+  };
+  return function* (aliases) {
+    const request = JSON.stringify([...aliases]);
+    if (previous?.request === request) return previous.keys;
+    const keys = yield find(aliases);
+    previous = { request, keys };
+    return keys;
   };
 }
 
@@ -239,9 +258,11 @@ export function distinctFacts(fields: Fields, input: RowFacts): RowFacts {
         ? input.cardinality
         : "at-most-one",
     };
-  const tuple = declaredKeys([names]);
+  const keys = unionKeys(input.keys, declaredKeys([names]));
   return {
-    keys: (aliases) => minimalKeys([...input.keys(aliases), ...tuple(aliases)]),
+    keys: function* (aliases) {
+      return minimalKeys(yield keys(aliases));
+    },
     cardinality: input.cardinality,
   };
 }
@@ -259,9 +280,7 @@ export function setFacts(
     else if (right.cardinality === "zero") cardinality = left.cardinality;
   } else if (operator === "intersect") {
     keys =
-      left.keys === right.keys
-        ? left.keys
-        : (aliases) => [...left.keys(aliases), ...right.keys(aliases)];
+      left.keys === right.keys ? left.keys : unionKeys(left.keys, right.keys);
     if (left.cardinality === "zero" || right.cardinality === "zero")
       cardinality = "zero";
     else if (upperOne(left.cardinality) || upperOne(right.cardinality))

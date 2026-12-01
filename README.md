@@ -408,6 +408,8 @@ The relational tree keeps each filter and limit at its place during provider sub
 
 The shared planner resolves bindings and derives keys, ordering, and cardinality. The SELECT renderer decides which operators can share a query block. For example, a filter applied after a limit needs an outer query so it sees only the selected rows. Each dialect supplies its SQL type names, parameter markers, and arithmetic rules.
 
+The planner uses an explicit stack for nested queries, scalar expressions, and key checks. Each operation recorded in a plan explanation includes its full path. In a long chain of joins, the combined size of those paths grows quadratically with depth.
+
 The plan carries the statement kind and the owning compute instance. A PostgreSQL or DuckDB write with a result contract validates it inside the same transaction. A prepared handle owns a separate session for its lifetime, so the public API restricts it to reads outside the client's transactions. A PostgreSQL or DuckDB compute serves one database. A Spark compute addresses the catalogs configured for its source domains.
 
 From the project root, run `pnpm test` and `pnpm typecheck`. The default suite runs embedded PostgreSQL and DuckDB locally.

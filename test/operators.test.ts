@@ -37,6 +37,18 @@ function invalid(node: RelNode, reason = "InvalidExpression") {
   if (result._tag === "Failure") assert.equal(result.failure.reason, reason);
 }
 
+test("deeply composed predicates keep their parameter and three-valued operations", () => {
+  const flag = Q.param("flag", Scalar.nullable(Scalar.bool));
+  let condition = Q.not(flag);
+  for (let depth = 1; depth < 3_000; depth++) condition = Q.not(condition);
+  const plan = planned(Q.where(seed, () => condition));
+  assert.equal(plan.sql.match(/\(NOT /g)?.length, 3_000);
+  assert.deepEqual(
+    plan.explanation.parameters.map((p) => p.name),
+    ["flag"],
+  );
+});
+
 test("boolean operators preserve PostgreSQL three-valued logic", async () => {
   const values = [true, false, null];
   const rows = values.flatMap((a) => values.map((b) => ({ a, b })));
