@@ -7,6 +7,7 @@ import { Context, Effect, Layer, Schema, Stream } from "effect";
 import { SqlClient } from "effect/sql";
 import { Compute, Q, Scalar, duckdbCapabilities } from "ehwhat";
 import { makeClient } from "ehwhat/duckdb";
+import { checkPortableReport } from "./portable-report.js";
 import { fixtureLeaderboard } from "../examples/leaderboard.js";
 
 class Reports extends Context.Service<
@@ -26,6 +27,13 @@ const setup = Effect.gen(function* () {
   const sql = yield* makeClient();
   return { sql, compute: Compute.make(sql, config) };
 });
+
+test("a portable report plans and executes on DuckDB", () =>
+  Effect.runPromise(
+    Effect.scoped(
+      Effect.flatMap(setup, ({ compute }) => checkPortableReport(compute)),
+    ),
+  ));
 
 test("DuckDB stream consumers can use their transaction and roll back its writes", async () => {
   await Effect.runPromise(

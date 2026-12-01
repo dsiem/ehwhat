@@ -51,6 +51,10 @@ test("boolean operators preserve PostgreSQL three-valued logic", async () => {
     (row) => ({
       a: row.a,
       b: row.b,
+      all: Q.and(),
+      any: Q.or(),
+      singleAnd: Q.and(row.a),
+      singleOr: Q.or(row.a),
       and: Q.and(row.a, row.b, truth),
       or: Q.or(row.a, row.b, Q.literal(Scalar.bool, false)),
       not: Q.not(row.a),
@@ -65,6 +69,10 @@ test("boolean operators preserve PostgreSQL three-valued logic", async () => {
           rows.map(({ a, b }) => ({
             a,
             b,
+            all: true,
+            any: false,
+            singleAnd: a,
+            singleOr: a,
             and:
               a === false || b === false
                 ? false
@@ -411,7 +419,7 @@ test("operator scope and output descriptors are checked recursively", () => {
       ...raw.node,
       projection: {
         // @ts-expect-error Dynamic IR may violate the closed operator arity.
-        value: { _tag: "ScalarCall", operator: "and", args: [truth.node] },
+        value: { _tag: "ScalarCall", operator: "not", args: [] },
       },
     });
   }

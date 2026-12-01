@@ -136,10 +136,29 @@ export type EncodingContracts = [
   >,
 ];
 
-// @ts-expect-error AND requires at least two operands.
-Q.and(yes);
-// @ts-expect-error OR requires at least two operands.
-Q.or();
+export function optionalFilters(include: boolean) {
+  const flag = Q.param("flag", Scalar.nullable(Scalar.bool));
+  const filters = include ? [flag] : [];
+  return Q.select(rows, () => ({
+    all: Q.and(...filters),
+    any: Q.or(...filters),
+    none: Q.or(),
+  }));
+}
+type Filters = ReturnType<typeof optionalFilters>;
+export type OptionalFilters = [
+  Assert<Equal<Q.Input<Filters>, { readonly flag: boolean | null }>>,
+  Assert<
+    Equal<
+      Q.Row<Filters>,
+      {
+        readonly all: boolean | null;
+        readonly any: boolean | null;
+        readonly none: boolean;
+      }
+    >
+  >,
+];
 // @ts-expect-error Boolean operations require canonical boolean operands.
 Q.and(yes, one);
 // @ts-expect-error NOT accepts boolean expressions.

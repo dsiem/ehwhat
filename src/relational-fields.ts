@@ -1,4 +1,3 @@
-import type { Schema } from "effect";
 import type {
   Column,
   ColumnStorage,
@@ -6,6 +5,7 @@ import type {
   Fields,
   JoinKind,
   SetOperator,
+  NamedFields,
   StorageMismatch,
 } from "./ir.js";
 import { sameStorage } from "./ir.js";
@@ -30,9 +30,6 @@ export function descriptorAccepts(
   );
 }
 
-type SqlFields<F extends Fields> = {
-  [K in keyof F as K extends string | number ? `${K}` : never]: F[K];
-};
 type InsertColumnMismatch<Target, Input> = Target extends Column
   ? [Input] extends [CompatibleColumn<Target>]
     ? never
@@ -53,31 +50,18 @@ export type InsertMismatch<
   Input extends Fields,
 > = Target extends unknown
   ? Input extends unknown
-    ? InsertShapeMismatch<SqlFields<Target>, SqlFields<Input>>
+    ? InsertShapeMismatch<NamedFields<Target>, NamedFields<Input>>
     : never
   : never;
 
-export type NullableField<C extends Column> = C extends {
-  readonly nullable: true;
-}
-  ? C
-  : Scalar.Scalar<
-      C["sqlType"],
-      Schema.NullOr<C["schema"]>,
-      true,
-      C["representation"]
-    >;
-
-export function nullableField<C extends Column>(column: C): NullableField<C> {
+export function nullableField<C extends Column>(column: C): Scalar.Nullable<C> {
   if (!Scalar.isScalar(column))
     throw new TypeError("Expected a scalar descriptor");
-  return (
-    column.nullable ? column : Scalar.nullable(column)
-  ) as NullableField<C>;
+  return Scalar.nullable(column);
 }
 
 type Padded<F extends Fields> = {
-  readonly [K in keyof F]: NullableField<F[K]>;
+  readonly [K in keyof F]: Scalar.Nullable<F[K]>;
 };
 function paddedFields(fields: Fields): Fields {
   return Object.freeze(
@@ -179,7 +163,7 @@ export function validateSetOperands(
 type UnionFields<L extends Fields, R extends Fields> = {
   readonly [K in keyof L]: K extends keyof R
     ? true extends R[K]["nullable"]
-      ? NullableField<L[K]>
+      ? Scalar.Nullable<L[K]>
       : L[K]
     : L[K];
 };

@@ -104,18 +104,15 @@ type Encoding<Q extends Statement> = Meta<Q>["services"];
 type EntryValue<F> = F extends unknown ? F[Exclude<keyof F, symbol>] : never;
 type Decoding<F extends IR.Fields> =
   EntryValue<F>["schema"]["DecodingServices"];
-type NamedFields<F extends IR.Fields> = {
-  [K in keyof F as Exclude<K, symbol>]: F[K];
-};
 type FixtureRow<F extends IR.Fields> = {
-  readonly [K in keyof F as Exclude<K, symbol>]: InputValue<F[K]>;
+  readonly [K in keyof F as IR.SqlFieldName<K>]: InputValue<F[K]>;
 } & Partial<Record<Extract<keyof F, symbol>, unknown>>;
 type FixtureInput<F extends IR.Fields> = object &
   RequiredInput<F extends IR.Fields ? (row: FixtureRow<F>) => void : never>;
 export type Services<Q extends Statement> = Encoding<Q> | Decoding<Q["fields"]>;
 
 type NoInputs = Record<never, never>;
-type FieldKey<F> = Extract<keyof F, string>;
+type FieldKey<F> = IR.SqlFieldName<keyof F>;
 type KeyList<F> = readonly (readonly FieldKey<F>[])[];
 const declarationType: unique symbol = Symbol("Declaration");
 const declarations = new WeakSet<object>();
@@ -138,13 +135,13 @@ export interface Physical<F extends IR.Fields> extends IR.Source {
 function freezeKeys(keys: IR.Keys): IR.Keys {
   return Object.freeze(keys.map((key) => Object.freeze([...key])));
 }
-function freezeFields<F extends IR.Fields>(fields: F): NamedFields<F> {
+function freezeFields<F extends IR.Fields>(fields: F): IR.NamedFields<F> {
   const entries = Object.entries(fields);
   for (const [, column] of entries) {
     if (!Scalar.isScalar(column))
       throw new TypeError("Fields must contain scalar descriptors");
   }
-  return Object.freeze(Object.fromEntries(entries)) as NamedFields<F>;
+  return Object.freeze(Object.fromEntries(entries)) as IR.NamedFields<F>;
 }
 // A literal key identifies one value. A union or an index signature can identify many.
 type SingleLiteral<K extends PropertyKey, Whole = K> = K extends unknown
@@ -158,7 +155,7 @@ export function relation<const Name extends string, const F extends IR.Fields>(
   name: Name & SingleLiteral<Name>,
   fields: F,
   keys?: KeyList<F>,
-): Logical<Name, NamedFields<F>>;
+): Logical<Name, IR.NamedFields<F>>;
 export function relation<
   const Name extends string,
   const F extends IR.Fields,
@@ -168,13 +165,13 @@ export function relation<
   fields: F,
   keys: KeyList<F>,
   identity: Id & SingleLiteral<Id>,
-): Logical<Name, NamedFields<F>, Id>;
+): Logical<Name, IR.NamedFields<F>, Id>;
 export function relation<const Name extends string, const F extends IR.Fields>(
   name: Name,
   fields: F,
   keys: KeyList<F> = [],
   identity?: symbol,
-): Logical<Name, NamedFields<F>, Name | symbol> {
+): Logical<Name, IR.NamedFields<F>, Name | symbol> {
   return register(
     {
       [declarationType]: identity ?? name,
@@ -192,7 +189,7 @@ export function source<const F extends IR.Fields>(
   table: readonly [schema: string, table: string],
   fields: F,
   keys: KeyList<F> = [],
-): Physical<NamedFields<F>> {
+): Physical<IR.NamedFields<F>> {
   return register(
     {
       [declarationType]: "table" as const,
@@ -241,7 +238,7 @@ export function values<const F extends IR.Fields>(
   rows: ReadonlyArray<NoInfer<FixtureInput<F>>>,
   keys: KeyList<F> = [],
 ): Query<
-  NamedFields<F>,
+  IR.NamedFields<F>,
   NoInputs,
   never,
   EntryValue<F>["schema"]["EncodingServices"]
@@ -272,7 +269,7 @@ type Columns<F extends IR.Fields> = {
 };
 type Selection = Readonly<Record<string, Expr>>;
 type Selected<F extends Selection> = {
-  readonly [K in keyof F as Exclude<K, symbol>]: F[K]["column"];
+  readonly [K in keyof F as IR.SqlFieldName<K>]: F[K]["column"];
 };
 function expr<C extends IR.Column, I, R>(
   column: C,
@@ -400,28 +397,19 @@ export const lte = comparison("lte");
 export const gt = comparison("gt");
 export const gte = comparison("gte");
 
-export function and<
-  const E extends readonly [Predicate, Predicate, ...Predicate[]],
->(
-  ...operands: E
-): Expr<
-  Operators.BooleanResult<E[number]["column"]>,
-  ExprInput<E[number]>,
-  ExprServices<E[number]>
-> {
-  return scalarCall("and", operands);
+function logical(operator: "and" | "or") {
+  return function <const E extends readonly Predicate[]>(
+    ...operands: E
+  ): Expr<
+    Operators.BooleanResult<E[number]["column"]>,
+    ExprInput<E[number]>,
+    ExprServices<E[number]>
+  > {
+    return scalarCall(operator, operands);
+  };
 }
-export function or<
-  const E extends readonly [Predicate, Predicate, ...Predicate[]],
->(
-  ...operands: E
-): Expr<
-  Operators.BooleanResult<E[number]["column"]>,
-  ExprInput<E[number]>,
-  ExprServices<E[number]>
-> {
-  return scalarCall("or", operands);
-}
+export const and = logical("and");
+export const or = logical("or");
 export function not<E extends Predicate>(
   value: E,
 ): Expr<Operators.BooleanResult<E["column"]>, ExprInput<E>, ExprServices<E>> {
@@ -810,8 +798,8 @@ export function aggregate<
 
 export function groupCount<
   Q extends Query,
-  S extends Selection,
-  const Name extends string,
+  S extends Selection = {},
+  const Name extends string = string,
 >(
   input: Q,
   group: (
@@ -823,7 +811,12 @@ export function groupCount<
   Input<Q> & ExprInput<EntryValue<S>>,
   Needs<Q>,
   Encoding<Q> | ExprServices<EntryValue<S>>
-> {
+>;
+export function groupCount<Q extends Query>(
+  input: Q,
+  group: (row: Columns<Q["fields"]>) => Selection,
+  countName: string,
+) {
   return aggregateQuery(
     { _tag: "GroupCount", countName },
     input,
@@ -835,12 +828,7 @@ export function groupCount<
         );
       return { ...key, [countName]: rows.count() };
     },
-  ) as Query<
-    Selected<S> & Readonly<Record<Name, typeof Scalar.int8>>,
-    Input<Q> & ExprInput<EntryValue<S>>,
-    Needs<Q>,
-    Encoding<Q> | ExprServices<EntryValue<S>>
-  >;
+  );
 }
 
 export interface Ordering<E extends Expr = Expr> {

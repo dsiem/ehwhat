@@ -136,6 +136,13 @@ test("conjunctive joins can match every column of a composite key", () => {
     );
   assert.deepEqual(explain(join(Q.and)).keys, [["id"]]);
   assert.deepEqual(explain(join(Q.or)).keys, []);
+  const singleton = Q.innerJoin(
+    records,
+    records,
+    (l, r) => Q.or(Q.eq(l.id, r.id)),
+    (l) => ({ id: l.id }),
+  );
+  assert.deepEqual(explain(singleton).keys, [["id"]]);
 });
 
 test("group and returning projections keep the uniqueness of their input aliases", () => {

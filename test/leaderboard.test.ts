@@ -15,6 +15,7 @@ import {
   UserRecords,
   Users,
 } from "../examples/leaderboard.js";
+import { checkPortableReport } from "./portable-report.js";
 import { makeDatabase } from "./database.js";
 
 const target = {
@@ -44,6 +45,15 @@ const westRanking = [
   { userId: 8, name: "Ravi", orderCount: 2n },
   { userId: 2, name: "Mei", orderCount: 1n },
 ];
+
+test("a portable report plans and executes on PostgreSQL", () =>
+  Effect.runPromise(
+    Effect.scoped(
+      Effect.flatMap(makeDatabase, ({ sql }) =>
+        checkPortableReport(Compute.make(sql, config)),
+      ),
+    ),
+  ));
 
 test("a named compute Layer runs the same tenant report over tables and VALUES", async () => {
   await Effect.runPromise(

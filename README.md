@@ -335,7 +335,9 @@ Set operands must expose the same field names, SQL types and storage representat
 | Range, membership, and pattern | `Q.between(value, low, high)` includes both endpoints. `Q.inList(value, choices)` tests membership. `Q.like(value, pattern)` accepts SQL text patterns with `%` and `_` wildcards. |
 | Arithmetic                     | `Q.add`, `Q.subtract`, `Q.multiply`, `Q.divide`, `Q.mod`                                                                                                                           |
 
-Pass column expressions, `Q.literal`, or `Q.param` as operands. SQL predicates can evaluate to unknown, which decodes as `null`. Filters keep only true rows. An empty membership list yields false. Arithmetic accepts `int4`, `int8`, and `numeric` operands. Mixed operands use the wider SQL type. Integer division truncates toward zero.
+Pass column expressions, `Q.literal`, or `Q.param` as operands. SQL predicates can evaluate to unknown, which decodes as `null`. Filters keep only true rows. A dynamically assembled list of predicates can be spread into `Q.and(...filters)` or `Q.or(...filters)`. With no operands, `Q.and()` yields true and `Q.or()` yields false. With one operand, both preserve its SQL truth value, including null. An empty membership list yields false. Arithmetic accepts `int4`, `int8`, and `numeric` operands. Mixed operands use the wider SQL type. Integer division truncates toward zero.
+
+Keep DuckDB’s `error_on_division_by_zero` and Spark’s `spark.sql.ansi.enabled` set to `true` so integer division and remainder raise an error for a non-null dividend and a zero divisor, as PostgreSQL does.
 
 `Q.take` accepts a non-nullable expression with the canonical `int4` or `int8` representation. For a 64-bit row limit, use `Q.param("limit", Scalar.int8)` and pass a value such as `{ limit: 5n }`. Spark limits must fit a signed 32-bit integer.
 
@@ -344,11 +346,11 @@ Pass column expressions, `Q.literal`, or `Q.param` as operands. SQL predicates c
 - `Q.select`, `Q.where`, `Q.innerJoin`, `Q.groupCount`, `Q.orderBy` and `Q.take` construct inspectable syntax. Each callback runs once against symbolic columns. The join's projection names the result fields. Choose a single literal name for the count field. An empty grouping key produces a global count, including zero on empty input.
 - `Scalar.int4`, `Scalar.int8`, `Scalar.numeric`, `Scalar.text` and `Scalar.bool` describe SQL values. `Scalar.numeric` reads and writes exact decimal strings. `Scalar.nullable` admits SQL null. `Q.isNull` tests for null.
 - `Scalar.make(sqlType, schema)` adds an application codec. For `int8` the wire representation is decimal text, preserving the full signed 64-bit range. Parameter encoders and result decoders run in the caller's Effect context. Keep object-valued literals immutable when using custom codecs.
-- A custom scalar has its own storage representation. Reuse its declaration for provider fields, SQL equality and insert targets. Two codecs can explicitly declare the same representation with the third argument to `Scalar.make`. For example, a string refinement that preserves PostgreSQL text can pass `Scalar.text.representation`. Sharing a representation asserts that equal application values have compatible stored meanings. Use a provider projection to convert values that use a different encoding. To deliberately read the existing SQL value in a different representation, project `Q.reinterpret(row.field, destination)`. The SQL type must match and the destination must admit any source nulls. The expression leaves the stored value intact. Nullable descriptors retain their column's representation.
+- A custom scalar has its own storage representation. Reuse its declaration for provider fields, SQL equality and insert targets. Two codecs can explicitly declare the same representation with the third argument to `Scalar.make`. For example, a string refinement that preserves PostgreSQL text can pass `Scalar.text.representation`. Sharing a representation asserts that equal application values have compatible stored meanings. Use a provider projection to convert values that use a different encoding. To deliberately read the existing SQL value in a different representation, project `Q.reinterpret(row.field, destination)`. The SQL type must match and the destination must admit any source nulls. The expression leaves the stored value intact. Nullable descriptors retain their column's representation. They handle SQL null before invoking the wrapped codec, so a custom fallback cannot turn a missing outer-join value into an application value.
 - `Q.Input<typeof query>`, `Q.Row<typeof query>` and `Q.Needs<typeof query>` expose inferred contracts. Reuse a parameter declaration wherever its value is shared. The planner reports independent declarations with the same parameter name. If the query is chosen at runtime, supply the inputs and codec services needed by every possible branch.
 - Export a logical relation declaration and import that same value in its consumers and providers. For a dynamic display name, or when two modules use the same display name, give each declaration its own named `const id = Symbol("Users")` as the fourth argument to `Q.relation("Users", fields, keys, id)`. TypeScript requires a literal name or a unique symbol at declaration. If a caller later widens those types or chooses a provider at runtime, its input contract conservatively includes every possible binding.
 - Only reachable provider implementations introduce execution parameters, features and SQL.
-- Field declarations and projections use their own enumerable string keys as SQL column names. The query ignores symbol-keyed metadata when inferring and decoding rows.
+- Field declarations and projections use their own enumerable string keys as SQL column names. A property declared as `0` has the SQL name `"0"` in keys, projections, and set operations. The query ignores symbol-keyed metadata when inferring and decoding rows.
 - When a scalar descriptor is chosen at runtime, its literal, fixture, or parameter input must satisfy every possible codec. Narrow the descriptor first to use a value accepted by only one codec.
 - Declare keys as lists of field names, such as `[["tenant", "id"]]`. Planning checks required key evidence through each substitution. The runtime checks fixture keys after encoding their rows. A key projected under two names can be witnessed by either name. Plan explanations list representative minimal keys. The planner can prove other requested combinations without enumerating every possible composite key.
 
@@ -372,6 +374,25 @@ When a query uses the same repeatable fixture-backed relation more than once in 
 | `compute.prepare(plan)`                       | Reserves a session for a scoped read handle. Calls on the handle are serialized. Scope exit deallocates the statement and releases the session.   |
 | `Q.insertInto(target, input, returning?)`     | Constructs an insert over a read. Use `Q.provide` on the finished statement to supply logical relations.                                          |
 | `compute.plan(query, { singleDomain: true })` | Restricts the statement to one configured source-domain label. Inserts always apply this policy.                                                  |
+
+A report that runs on any of the three engines can accept `Compute.QueryOperations`. Plan and execute on the compute passed by the caller. Type inference carries its driver errors and the query’s parameter and row types through the function.
+
+```ts
+const scores = Q.values({ score: Scalar.int4 }, [{ score: 3 }, { score: 7 }]);
+const highScores = Q.where(scores, (row) =>
+  Q.gte(row.score, Q.param("minimum", Scalar.int4)),
+);
+
+function readScores<T extends string, D extends Compute.Dialect, E>(
+  compute: Compute.QueryOperations<T, D, E>,
+  minimum: number,
+) {
+  return Effect.gen(function* () {
+    const plan = yield* compute.plan(highScores);
+    return yield* compute.execute(plan, { minimum });
+  });
+}
+```
 
 A prepared handle belongs to its reserved session. Preparing or using one inside the same client's active transaction fails with `SessionConflict`. Execute a read plan directly to use the transaction's connection. Using a handle after scope exit fails with `Closed`. DuckDB binds parameters directly on the native prepared statement. For PostgreSQL prepared calls, the runtime binds values to a quoting query on the reserved session before issuing PostgreSQL's `EXECUTE` command.
 

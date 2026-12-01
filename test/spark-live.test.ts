@@ -10,6 +10,8 @@ import { fileURLToPath } from "node:url";
 import { Effect } from "effect";
 import { Provider, Q, Scalar, Spark, sparkCapabilities } from "ehwhat";
 
+import { checkPortableReport } from "./portable-report.js";
+
 test("the public Spark compute executes fixtures, providers and table writes on Apache Spark", async (t) => {
   const python = process.env.SPARK_TEST_PYTHON;
   if (!python)
@@ -92,6 +94,7 @@ test("the public Spark compute executes fixtures, providers and table writes on 
 
   await Effect.runPromise(
     Effect.gen(function* () {
+      yield* checkPortableReport(compute);
       yield* compute.write(
         yield* compute.plan(Q.insertInto(ledger, fixture)),
         {},

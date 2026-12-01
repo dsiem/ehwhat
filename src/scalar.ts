@@ -82,15 +82,29 @@ export function make<T extends SqlType, S extends Schema.Top>(
   return descriptor(sqlType, schema, false, representation, false);
 }
 
+export type Nullable<C extends Column> = C extends { readonly nullable: true }
+  ? C
+  : Scalar<
+      C["sqlType"],
+      | Schema.Union<readonly [Schema.Null, C["schema"]]>
+      | (true extends C["nullable"] ? C["schema"] : never),
+      true,
+      C["representation"]
+    >;
+
 export function nullable<
   const T extends SqlType,
   S extends Schema.Top,
   const Rep extends Representation,
->(column: Scalar<T, S, boolean, Rep>): Scalar<T, Schema.NullOr<S>, true, Rep> {
+  C extends Scalar<T, S, boolean, Rep> = Scalar<T, S, boolean, Rep>,
+>(column: C): Nullable<C>;
+export function nullable(column: Scalar<SqlType, Schema.Top, boolean>) {
   if (!isScalar(column)) throw new TypeError("Expected a scalar descriptor");
+  if (column.nullable) return column;
   return descriptor(
     column.sqlType,
-    Schema.NullOr(column.schema),
+    // SQL NULL takes precedence over a domain codec's fallback or sentinel.
+    Schema.Union([Schema.Null, column.schema]),
     true,
     column.representation,
     column.pureEncoder,

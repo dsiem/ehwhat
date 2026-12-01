@@ -7,6 +7,43 @@ type Equal<A, B> =
     : false;
 type Assert<T extends true> = T;
 
+type LabelCodec = Schema.Codec<number, string, "read-label", "write-label">;
+function nullableContracts(
+  codec: LabelCodec,
+  flag: boolean,
+  widened: Scalar.Scalar<"text", LabelCodec, boolean>,
+) {
+  const required = Scalar.make("text", codec);
+  const once = Scalar.nullable(required);
+  return {
+    once,
+    repeated: Scalar.nullable(once),
+    either: Scalar.nullable(flag ? required : once),
+    widened: Scalar.nullable(widened),
+  };
+}
+type Nullable = ReturnType<typeof nullableContracts>;
+export type NullableContracts = [
+  Assert<Equal<Nullable["once"], Nullable["repeated"]>>,
+  Assert<Equal<Nullable["once"], Nullable["either"]>>,
+  Assert<
+    Equal<
+      Nullable["once"]["schema"]["members"],
+      readonly [Schema.Null, LabelCodec]
+    >
+  >,
+  Assert<Equal<Nullable["widened"]["nullable"], true>>,
+  Assert<Equal<Extract<"members", keyof Nullable["widened"]["schema"]>, never>>,
+  Assert<Equal<Nullable["widened"]["schema"]["Type"], number | null>>,
+  Assert<Equal<Nullable["widened"]["schema"]["Encoded"], string | null>>,
+  Assert<
+    Equal<Nullable["widened"]["schema"]["DecodingServices"], "read-label">
+  >,
+  Assert<
+    Equal<Nullable["widened"]["schema"]["EncodingServices"], "write-label">
+  >,
+];
+
 export function report(
   codec: Schema.Codec<number, string, "read-label", "write-label">,
 ) {
@@ -82,4 +119,16 @@ const projected = Q.aggregate(
 export type ProjectionNames = [
   Assert<Equal<Q.Row<typeof projected>, { readonly count: bigint }>>,
   Assert<Equal<Q.Input<typeof projected>, {}>>,
+];
+
+const flag = Q.param("flag", Scalar.bool);
+const total = Q.groupCount(
+  Q.where(Q.values({}, [{}]), () => flag),
+  () => ({}),
+  "n",
+);
+export type GlobalCount = [
+  Assert<Equal<Q.Input<typeof total>, { readonly flag: boolean }>>,
+  Assert<Equal<Q.Services<typeof total>, never>>,
+  Assert<Equal<Q.Row<typeof total>, { readonly n: bigint }>>,
 ];

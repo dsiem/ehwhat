@@ -34,7 +34,11 @@ export interface Column extends ColumnStorage {
   readonly schema: Schema.Codec<unknown, unknown, unknown, unknown>;
 }
 export type ColumnValue<C extends Column> = C["schema"]["Type"];
+export type SqlFieldName<K> = `${Extract<K, string | number>}`;
 export type Fields = Readonly<Record<string, Column>>;
+export type NamedFields<F extends Fields> = {
+  [K in keyof F as SqlFieldName<K>]: F[K];
+};
 export type Keys = readonly (readonly string[])[];
 export interface Relation {
   readonly identity: string | symbol;
@@ -63,7 +67,7 @@ export type ScalarCall =
   | {
       readonly _tag: "ScalarCall";
       readonly operator: "and" | "or";
-      readonly args: readonly [Expression, Expression, ...Expression[]];
+      readonly args: readonly Expression[];
     }
   | {
       readonly _tag: "ScalarCall";

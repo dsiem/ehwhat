@@ -21,6 +21,25 @@ export type NamedFields = [
   Assert<Equal<Q.Row<typeof fromTable>, NamedRow>>,
 ];
 
+const numbered = Q.values({ 0: Scalar.int4 }, [{ 0: 1 }], [["0"]]);
+const projected = Q.select(numbered, (r) => ({ 0: r[0] }));
+const quoted = Q.values({ "0": Scalar.nullable(Scalar.int4) }, [{ "0": null }]);
+const combined = Q.union(projected, quoted);
+const numberedRelation = Q.relation("Numbered", { 0: Scalar.int4 }, [["0"]]);
+const numberedSource = Q.source(
+  "db",
+  ["public", "numbered"],
+  { 0: Scalar.int4 },
+  [["0"]],
+);
+// @ts-expect-error The group and count would both produce the SQL column "0".
+Q.groupCount(numbered, (r) => ({ 0: r[0] }), "0");
+export type NumberedFields = [
+  Assert<Equal<keyof typeof numberedRelation.fields, "0">>,
+  Assert<Equal<keyof typeof numberedSource.fields, "0">>,
+  Assert<Equal<Q.Row<typeof combined>, { readonly "0": number | null }>>,
+];
+
 export function joinedReport(
   codec: Schema.Codec<number, string, "read-code", "write-code">,
 ) {

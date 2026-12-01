@@ -138,21 +138,31 @@ export function groupedKeys(
 }
 
 function joinedFields(expression: Expression, binder: symbol): string[] {
-  const predicate = storageExpression(expression);
-  if (predicate._tag === "ScalarCall" && predicate.operator === "and")
-    return predicate.args.flatMap((term) => joinedFields(term, binder));
-  if (predicate._tag !== "Eq") return [];
-  const left = storageExpression(predicate.left);
-  const right = storageExpression(predicate.right);
-  if (
-    left._tag !== "Column" ||
-    right._tag !== "Column" ||
-    left.binder === right.binder
-  ) {
-    return [];
+  const pending = [expression];
+  const fields: string[] = [];
+  let term: Expression | undefined;
+  while ((term = pending.pop()) !== undefined) {
+    const predicate = storageExpression(term);
+    if (
+      predicate._tag === "ScalarCall" &&
+      (predicate.operator === "and" ||
+        (predicate.operator === "or" && predicate.args.length === 1))
+    ) {
+      for (const arg of predicate.args) pending.push(arg);
+    } else if (predicate._tag === "Eq") {
+      const left = storageExpression(predicate.left);
+      const right = storageExpression(predicate.right);
+      if (
+        left._tag === "Column" &&
+        right._tag === "Column" &&
+        left.binder !== right.binder
+      ) {
+        if (left.binder === binder) fields.push(left.name);
+        if (right.binder === binder) fields.push(right.name);
+      }
+    }
   }
-  const operand = left.binder === binder ? left : right;
-  return operand.binder === binder ? [operand.name] : [];
+  return fields;
 }
 
 interface RowFacts {

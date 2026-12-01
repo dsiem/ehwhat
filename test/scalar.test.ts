@@ -1,11 +1,66 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Effect, Schema, SchemaTransformation } from "effect";
+import { Effect, Option, Schema, SchemaTransformation } from "effect";
 import * as Compute from "../src/compute.js";
 import * as Q from "../src/query.js";
 import * as Scalar from "../src/scalar.js";
 import { postgresCapabilities } from "../src/planner.js";
 import { makeDatabase } from "./database.js";
+
+test("SQL null survives custom codecs in outer joins and nullable parameters", async () => {
+  const recovered = Scalar.make(
+    "text",
+    Schema.String.pipe(
+      Schema.catchDecoding(() => Effect.succeed(Option.some("fallback"))),
+    ),
+  );
+  const sentinel = Scalar.make(
+    "text",
+    Schema.String.pipe(
+      Schema.decodeTo(
+        Schema.Null,
+        SchemaTransformation.transform({
+          decode: () => null,
+          encode: () => "missing",
+        }),
+      ),
+    ),
+  );
+  const optional = Scalar.nullable(sentinel);
+  const repeated = Scalar.nullable(optional);
+  assert.equal(repeated, optional);
+  const query = Q.leftJoin(
+    Q.values({}, [{}]),
+    Q.values({ label: recovered }, []),
+    () => Q.literal(Scalar.bool, true),
+    (_, right) => ({
+      label: right.label,
+      absent: Q.isNull(right.label),
+      optional: Q.isNull(Q.param("optional", repeated)),
+      encoded: Q.reinterpret(Q.param("sentinel", sentinel), Scalar.text),
+    }),
+  );
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { sql } = yield* makeDatabase;
+        const compute = Compute.make(sql, {
+          database: "postgres",
+          target: {
+            id: "nullable-codecs",
+            access: "read-only",
+            domains: [],
+            capabilities: postgresCapabilities,
+          },
+        });
+        assert.deepEqual(
+          yield* compute.run(query, { optional: null, sentinel: null }),
+          [{ label: null, absent: true, optional: true, encoded: "missing" }],
+        );
+      }),
+    ),
+  );
+});
 
 test("built-in and custom int8 codecs round-trip PostgreSQL decimal text without precision loss", async () => {
   await Effect.runPromise(

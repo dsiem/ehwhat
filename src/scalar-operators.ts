@@ -69,11 +69,15 @@ function binary(
   };
 }
 function logical(keyword: "AND" | "OR"): Policy {
+  const identity = keyword === "AND" ? "TRUE" : "FALSE";
   return {
     family: "boolean",
-    min: 2,
+    min: 0,
     max: Infinity,
-    render: (values) => `(${values.join(` ${keyword} `)})`,
+    render: (values) =>
+      values.length < 2
+        ? (values[0] ?? identity)
+        : `(${values.join(` ${keyword} `)})`,
   };
 }
 const policies = {
@@ -180,8 +184,6 @@ export function operatorIssue(
   const policy = policies[operator];
   if (operands.length < policy.min || operands.length > policy.max)
     return `${operator} received an invalid number of operands`;
-  const first = operands[0];
-  if (!first) return `${operator} requires an operand`;
   switch (policy.family) {
     case "boolean":
       return operands.every(
@@ -195,10 +197,12 @@ export function operatorIssue(
       )
         ? undefined
         : `${operator} requires the SQL text representation`;
-    case "comparison":
-      return operands.every((operand) => sameStorage(first, operand))
+    case "comparison": {
+      const first = operands[0];
+      return first && operands.every((operand) => sameStorage(first, operand))
         ? undefined
         : `${operator} requires a shared SQL type and storage representation`;
+    }
     case "numeric":
       return operands.every(isCanonicalNumeric)
         ? undefined
