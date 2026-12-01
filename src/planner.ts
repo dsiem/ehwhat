@@ -227,11 +227,7 @@ class Compiler {
         bindings: this.bindings,
         parameters: Array.from(
           this.parameters.values(),
-          ({ name, sqlType, path }) => ({
-            name,
-            sqlType,
-            path,
-          }),
+          ({ name, sqlType, path }) => ({ name, sqlType, path }),
         ),
         keys: explainKeys(relation.keys, relation.fields),
         cardinality: relation.cardinality,

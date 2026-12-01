@@ -23,7 +23,7 @@
     "build": "tsc -p tsconfig.build.json",
     "quickstart": "pnpm run build && node --import tsx test/quickstart.ts",
     "typecheck": "effect-tsgo tsc --noEmit && effect-tsgo tsc -p playground --noEmit",
-    "test": "pnpm run build && node --import tsx --test test/*.test.ts",
+    "test": "pnpm run build && tsc -p test/tsconfig.package.json && node --import tsx --test test/*.test.ts",
     "prepack": "pnpm run build",
     "playground": "vite --config playground/vite.config.ts",
     "playground:build": "vite build --config playground/vite.config.ts",

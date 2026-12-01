@@ -2,6 +2,8 @@ import type { Schema } from "effect";
 import type * as IR from "./ir.js";
 import * as Scalar from "./scalar.js";
 import {
+  type JoinFields,
+  type SetFields,
   joinProjectionFields,
   nullableField,
   setOutputFields,
@@ -540,32 +542,28 @@ export function select<Q extends Query, S extends Selection>(
     projection,
   });
 }
-type JoinFields<
-  K extends IR.JoinKind,
+type Join<K extends IR.JoinKind> = <
   L extends Query,
   R extends Query,
-> = ReturnType<typeof joinProjectionFields<K, L["fields"], R["fields"]>>;
+  P extends Predicate,
+  S extends Selection,
+>(
+  left: L,
+  right: R,
+  predicate: (l: Columns<L["fields"]>, r: Columns<R["fields"]>) => P,
+  pick: (
+    l: Columns<JoinFields<K, L["fields"], R["fields"]>[0]>,
+    r: Columns<JoinFields<K, L["fields"], R["fields"]>[1]>,
+  ) => S,
+) => Query<
+  Selected<S>,
+  Input<L> & Input<R> & ExprInput<P> & ExprInput<EntryValue<S>>,
+  Needs<L> | Needs<R>,
+  Encoding<L> | Encoding<R> | ExprServices<P> | ExprServices<EntryValue<S>>
+>;
 
-function join<K extends IR.JoinKind>(kind: K) {
-  return function <
-    L extends Query,
-    R extends Query,
-    P extends Predicate,
-    S extends Selection,
-  >(
-    left: L,
-    right: R,
-    predicate: (l: Columns<L["fields"]>, r: Columns<R["fields"]>) => P,
-    pick: (
-      l: Columns<JoinFields<K, L, R>[0]>,
-      r: Columns<JoinFields<K, L, R>[1]>,
-    ) => S,
-  ): Query<
-    Selected<S>,
-    Input<L> & Input<R> & ExprInput<P> & ExprInput<EntryValue<S>>,
-    Needs<L> | Needs<R>,
-    Encoding<L> | Encoding<R> | ExprServices<P> | ExprServices<EntryValue<S>>
-  > {
+function join<K extends IR.JoinKind>(kind: K): Join<K> {
+  return (left, right, predicate, pick) => {
     const leftBinder = Symbol("join.left");
     const rightBinder = Symbol("join.right");
     const on = checked(
@@ -575,11 +573,7 @@ function join<K extends IR.JoinKind>(kind: K) {
       ),
       expressions,
     ).node;
-    const [lhs, rhs] = joinProjectionFields<K, L["fields"], R["fields"]>(
-      kind,
-      left.fields,
-      right.fields,
-    );
+    const [lhs, rhs] = joinProjectionFields(kind, left.fields, right.fields);
     const { fields, projection } = project(
       pick(columns(lhs, leftBinder), columns(rhs, rightBinder)),
     );
@@ -645,16 +639,37 @@ type SetMismatch<
     : never
   : never;
 
-function setOperation<Op extends IR.SetOperator>(operator: Op) {
+type CompatibleOperand<
+  Op extends IR.SetOperator,
+  L extends Query,
+  R extends Query,
+> = R &
+  NoInfer<
+    [SetMismatch<Op, L["fields"], R["fields"]>] extends [never]
+      ? unknown
+      : never
+  >;
+
+type SetOperation<Op extends IR.SetOperator> = <
+  L extends Query,
+  R extends Query,
+>(
+  left: L,
+  right: CompatibleOperand<Op, L, R>,
+) => Query<
+  SetFields<Op, L["fields"], R["fields"]>,
+  Input<L> & Input<R>,
+  Needs<L> | Needs<R>,
+  Encoding<L> | Encoding<R>
+>;
+
+function setOperation<Op extends IR.SetOperator>(
+  operator: Op,
+): SetOperation<Op> {
   return function <L extends Query, R extends Query>(
     left: L,
-    right: R & NoInfer<[SetMismatch<Op, L["fields"], R["fields"]>] extends [never] ? unknown : never>,
-  ): Query<
-    ReturnType<typeof setOutputFields<Op, L["fields"], R["fields"]>>,
-    Input<L> & Input<R>,
-    Needs<L> | Needs<R>,
-    Encoding<L> | Encoding<R>
-  > {
+    right: CompatibleOperand<Op, L, R>,
+  ) {
     const fields = setOutputFields<Op, L["fields"], R["fields"]>(
       operator,
       left.fields,

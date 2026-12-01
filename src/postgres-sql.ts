@@ -255,7 +255,5 @@ export function inputFor(
   next: Consumer,
   alias: () => string,
 ): Select {
-  if (!needsSubquery(query, next)) return query;
-  const source = stored(query);
-  return source.read(`(${source.sql})`, alias());
+  return needsSubquery(query, next) ? derived(query, alias) : query;
 }

@@ -35,18 +35,20 @@ function paddedFields(fields: Fields): Fields {
   );
 }
 
+export type JoinFields<
+  K extends JoinKind,
+  L extends Fields,
+  R extends Fields,
+> = readonly [
+  K extends "right" | "full" ? Padded<L> : L,
+  K extends "left" | "full" ? Padded<R> : R,
+];
+
 export function joinProjectionFields<
   K extends JoinKind,
   L extends Fields,
   R extends Fields,
->(
-  kind: K,
-  left: L,
-  right: R,
-): readonly [
-  K extends "right" | "full" ? Padded<L> : L,
-  K extends "left" | "full" ? Padded<R> : R,
-];
+>(kind: K, left: L, right: R): JoinFields<K, L, R>;
 export function joinProjectionFields(
   kind: JoinKind,
   left: Fields,
@@ -97,11 +99,17 @@ type UnionFields<L extends Fields, R extends Fields> = {
     : L[K];
 };
 
+export type SetFields<
+  Op extends SetOperator,
+  L extends Fields,
+  R extends Fields,
+> = Op extends "union" ? UnionFields<L, R> : L;
+
 export function setOutputFields<
   Op extends SetOperator,
   L extends Fields,
   R extends Fields,
->(operator: Op, left: L, right: R): Op extends "union" ? UnionFields<L, R> : L;
+>(operator: Op, left: L, right: R): SetFields<Op, L, R>;
 export function setOutputFields(
   operator: SetOperator,
   left: Fields,

@@ -158,6 +158,16 @@ test("DISTINCT and set operators compare named storage tuples and respect query 
         }
         assert.deepEqual(yield* compute.run(Q.distinct(empty)), []);
         assert.deepEqual(yield* compute.run(Q.except(unit, unit)), []);
+        const logical = Q.relation("StoredIds", { id: Scalar.int4 });
+        const optional = Q.values({ id: Scalar.nullable(Scalar.int4) }, [
+          { id: null },
+        ]);
+        const combined = Q.union(Q.from(logical), optional);
+        const provided = Q.provide(combined, Q.bind(logical, ids(7, 7)));
+        assert.deepEqual(
+          yield* compute.run(Q.orderBy(provided, (r) => [Q.asc(r.id)])),
+          [{ id: 7 }, { id: null }],
+        );
       }),
     ),
   );
