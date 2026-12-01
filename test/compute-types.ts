@@ -1,5 +1,13 @@
 import { Context, Effect } from "effect";
-import { Compute, Q, Scalar, Spark, postgresCapabilities } from "ehwhat";
+import { makeClient } from "ehwhat/duckdb";
+import {
+  Compute,
+  Q,
+  Scalar,
+  Spark,
+  duckdbCapabilities,
+  postgresCapabilities,
+} from "ehwhat";
 
 class Reader extends Context.Service<Reader, Compute.Compute<"reader">>()(
   "app/Reader",
@@ -105,6 +113,36 @@ export function sparkPlanning(
     return [
       plan.explanation.dialect satisfies "spark",
       row.id satisfies bigint,
+    ];
+  });
+}
+
+export function duckdbPlanning(postgres: Compute.Compute<"reports">) {
+  return Effect.gen(function* () {
+    const sql = yield* makeClient();
+    const duck = Compute.make(sql, {
+      database: "memory",
+      target: {
+        dialect: "duckdb",
+        id: "reports",
+        access: "read-only",
+        capabilities: duckdbCapabilities,
+        domains: [],
+      },
+    });
+    const report = Q.select(Q.values({}, [{}]), () => ({
+      n: Q.param("n", Scalar.int8),
+    }));
+    const plan = yield* duck.plan(report);
+    // @ts-expect-error PostgreSQL and DuckDB plans have distinct dialects even with the same target ID.
+    yield* postgres.execute(plan, { n: 1n });
+    const other = yield* postgres.plan(report);
+    // @ts-expect-error A DuckDB compute requires a DuckDB plan.
+    yield* duck.execute(other, { n: 1n });
+    const row = yield* duck.exactlyOne(plan, { n: 1n });
+    return [
+      plan.explanation.dialect satisfies "duckdb",
+      row.n satisfies bigint,
     ];
   });
 }

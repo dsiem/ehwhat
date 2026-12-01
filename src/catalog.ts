@@ -12,12 +12,12 @@ interface CatalogColumn {
   readonly name: string;
   readonly type: string | null;
   readonly required: boolean;
-  readonly defaultCollation: boolean;
+  readonly defaultCollation?: boolean;
   readonly constraintId: string | null;
 }
 
 // Checking the relation by schema and name also avoids relying on search_path.
-const describeTable = `
+const postgresColumns = `
   SELECT a.attname AS name, CASE WHEN t.typnamespace = 'pg_catalog'::pg_catalog.regnamespace
               THEN t.typname END AS type,
          a.attnotnull AND NOT EXISTS (
@@ -41,6 +41,39 @@ const describeTable = `
     AND a.attnum > 0 AND NOT a.attisdropped
 `;
 
+const duckdbColumns = `
+  SELECT c.column_name AS name,
+         CASE c.data_type
+           WHEN 'INTEGER' THEN 'int4' WHEN 'BIGINT' THEN 'int8'
+           WHEN 'BOOLEAN' THEN 'bool' WHEN 'VARCHAR' THEN 'text'
+           ELSE CASE WHEN c.data_type LIKE 'DECIMAL(%' THEN 'numeric' END
+         END AS type,
+         NOT c.is_nullable AS required, k.constraint_index::VARCHAR AS "constraintId"
+  FROM system.main.duckdb_tables() t
+  JOIN system.main.duckdb_columns() c USING (database_oid, schema_oid, table_oid)
+  LEFT JOIN system.main.duckdb_constraints() k
+    ON k.database_oid = t.database_oid AND k.schema_oid = t.schema_oid
+    AND k.table_oid = t.table_oid AND k.constraint_type IN ('PRIMARY KEY', 'UNIQUE')
+    AND system.main.list_contains(k.constraint_column_indexes, c.column_index - 1)
+  WHERE t.database_name = system.main.current_database()
+    AND t.schema_name = $1 AND t.table_name = $2 AND NOT t.internal
+`;
+
+const catalogQueries = {
+  postgres: {
+    endpoint: `SELECT pg_catalog.current_database() AS name,
+                      pg_catalog.current_setting('transaction_read_only') AS "readOnly"`,
+    columns: postgresColumns,
+  },
+  duckdb: {
+    endpoint: `SELECT database_name AS name, CASE WHEN readonly THEN 'on' ELSE 'off' END AS "readOnly",
+                      system.main.current_setting('default_collation') AS collation
+               FROM system.main.duckdb_databases()
+               WHERE database_name = system.main.current_database() AND type = 'duckdb' AND NOT internal`,
+    columns: duckdbColumns,
+  },
+};
+
 function mismatch(source: SourceAssumption, message: string) {
   return new CatalogError({
     source: `${source.domain}/${source.table.join(".")}`,
@@ -59,7 +92,7 @@ function checkColumns(
   for (const [name, field] of Object.entries(source.fields)) {
     const column = byName.get(name);
     const type = field.sqlType === "boolean" ? "bool" : field.sqlType;
-    if (type === "text" && column && !column.defaultCollation) {
+    if (type === "text" && column?.defaultCollation === false) {
       return mismatch(
         source,
         `Text column ${name} must use the database default collation for fixture-compatible comparisons and ordering`,
@@ -96,13 +129,16 @@ export const validateCatalog = (
   client: SqlClient,
   database: string,
   sources: readonly SourceAssumption[],
+  dialect: keyof typeof catalogQueries = "postgres",
 ) =>
   Effect.gen(function* () {
     const sql = client.withoutTransforms();
-    const [endpoint] = yield* sql.unsafe<{ name: string; readOnly: string }>(
-      `SELECT pg_catalog.current_database() AS name,
-            pg_catalog.current_setting('transaction_read_only') AS "readOnly"`,
-    );
+    const queries = catalogQueries[dialect];
+    const [endpoint] = yield* sql.unsafe<{
+      name: string;
+      readOnly: string;
+      collation?: string;
+    }>(queries.endpoint);
     if (endpoint?.name !== database) {
       return yield* new CatalogError({
         source: database,
@@ -110,12 +146,25 @@ export const validateCatalog = (
         message: `Expected database ${database}, connected to ${String(endpoint?.name)}`,
       });
     }
+    if (
+      endpoint.collation !== undefined &&
+      !["", "binary", "c", "posix"].includes(endpoint.collation.toLowerCase())
+    ) {
+      return yield* new CatalogError({
+        source: database,
+        path: [],
+        message:
+          "DuckDB requires binary default collation for fixture key comparisons",
+      });
+    }
     const observations = new Map<string, readonly CatalogColumn[]>();
     for (const source of sources) {
       if (source.access === "write" && endpoint.readOnly !== "off") {
         return yield* mismatch(
           source,
-          "The connected PostgreSQL transaction is read-only",
+          dialect === "postgres"
+            ? "The connected PostgreSQL transaction is read-only"
+            : "The connected DuckDB database is read-only",
         );
       }
       if (source.database !== database) {
@@ -127,7 +176,10 @@ export const validateCatalog = (
       const name = JSON.stringify(source.table);
       let columns = observations.get(name);
       if (!columns) {
-        columns = yield* sql.unsafe<CatalogColumn>(describeTable, source.table);
+        columns = yield* sql.unsafe<CatalogColumn>(
+          queries.columns,
+          source.table,
+        );
         observations.set(name, columns);
       }
       const error = checkColumns(source, columns);

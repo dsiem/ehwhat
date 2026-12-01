@@ -42,7 +42,7 @@ export class SharedDefinitions<
   }
 
   finish(
-    statement: () => string,
+    statement: (clauses: string[]) => string,
     alias: () => string,
   ): {
     sql: string;
@@ -59,7 +59,7 @@ export class SharedDefinitions<
       definition.build = () => source.read(name, alias());
       origins.push({ name, path: definition.uses[0], uses: definition.uses });
     }
-    const sql = statement();
+    const sql = statement(clauses);
     return {
       sql: clauses.length ? `WITH ${clauses.join(", ")} ${sql}` : sql,
       origins,

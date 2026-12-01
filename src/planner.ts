@@ -7,7 +7,13 @@ import {
   operatorOutput,
   operatorSql,
 } from "./scalar-operators.js";
-import { aggregateSql, cast, identifier, marker } from "./sql-dialect.js";
+import {
+  aggregateSql,
+  cast,
+  exactDuckDBDecimal,
+  identifier,
+  marker,
+} from "./sql-dialect.js";
 import { SharedDefinitions } from "./postgres-definitions.js";
 import {
   columnValue,
@@ -85,6 +91,7 @@ export {
   PlanningError,
   postgresCapabilities,
   sparkCapabilities,
+  duckdbCapabilities,
 } from "./planner-contracts.js";
 export type {
   Capability,
@@ -96,6 +103,9 @@ export type {
   PlanOptions,
   PostgresTarget,
   SparkTarget,
+  DuckDBTarget,
+  SqlTarget,
+  Dialect,
   SourceAssumption,
   SqlArgument,
 } from "./planner-contracts.js";
@@ -303,7 +313,7 @@ class Compiler {
       fail(
         "IncompatibleSource",
         path,
-        `Target ${this.target.id} has no unambiguous ${this.dialect === "spark" ? "Spark catalog" : "PostgreSQL database"} for source domain ${source.domain}`,
+        `Target ${this.target.id} has no unambiguous ${this.dialect === "spark" ? "Spark catalog" : "database"} for source domain ${source.domain}`,
       );
     }
 
@@ -320,9 +330,9 @@ class Compiler {
       keys: source.keys,
     });
     const parts =
-      this.dialect === "spark"
-        ? [binding.database, schema, table]
-        : [schema, table];
+      this.dialect === "postgres"
+        ? [schema, table]
+        : [binding.database, schema, table];
     return parts.map((name) => identifier(this.dialect, name, path)).join(".");
   }
 
@@ -905,22 +915,31 @@ class Compiler {
     };
   }
 
+  private tableColumns(fields: Fields, alias: string, path: Path): Columns {
+    return new Map(
+      Object.entries(fields).map(([name, column]) => {
+        const label = identifier(this.dialect, name, [...path, name]);
+        const sql = `${alias}.${label}`;
+        return [
+          name,
+          this.dialect === "duckdb" && column.sqlType === "text"
+            ? { sql: `(${sql} COLLATE "binary")` }
+            : { sql, label },
+        ];
+      }),
+    );
+  }
+
   private table(source: Source, path: Path): RelationSql {
     const table = this.source(source, "read", path);
     const fields = source.fields;
-    const labels = new Map(
-      Object.keys(fields).map((name) => [
-        name,
-        identifier(this.dialect, name, [...path, name]),
-      ]),
-    );
     return {
       build: () => {
         const alias = this.alias();
         return scan(
           this.dialect,
           `${table} ${alias}`,
-          references(alias, labels),
+          this.tableColumns(fields, alias, path),
         );
       },
       fields,
@@ -1120,7 +1139,7 @@ class Compiler {
 
   private insert(
     operation: Extract<Operation, { _tag: "Insert" }>,
-  ): RelationFacts & { readonly statement: () => string } {
+  ): RelationFacts & { readonly statement: (clauses: string[]) => string } {
     const path = ["Insert"];
     if (this.target.access !== "read-write") {
       fail("ReadOnlyTarget", path, `Target ${this.target.id} is read-only`);
@@ -1154,9 +1173,15 @@ class Compiler {
     });
     const insert = (target: string) => {
       const query = input.build();
-      const items = keys.map(
-        (name) => columnValue(query.columns, name, path).sql,
-      );
+      const items = keys.map((name, index) => {
+        const value = columnValue(query.columns, name, path).sql;
+        return this.dialect === "duckdb" && fields[name]?.sqlType === "numeric"
+          ? exactDuckDBDecimal(
+              value,
+              `(SELECT ${targetNames[index]} FROM ${table} LIMIT 0)`,
+            )
+          : value;
+      });
       return `INSERT INTO ${target} (${targetNames.join(", ")}) ${statement(query, items)}`;
     };
     const base = { fields: operation.fields, order: "none" as const };
@@ -1172,12 +1197,6 @@ class Compiler {
 
     const returningPath = [...path, "RETURNING"];
     this.require("returning", returningPath);
-    const labels = new Map(
-      Object.keys(fields).map((name) => [
-        name,
-        identifier(this.dialect, name, [...returningPath, name]),
-      ]),
-    );
     const scope: Scope = [[returning.binder, fields]];
     const output = this.projections(
       operation.fields,
@@ -1187,15 +1206,20 @@ class Compiler {
     );
     return {
       ...base,
-      statement: () => {
+      statement: (clauses) => {
         const alias = this.alias();
-        const columns = references(alias, labels);
+        const columns = this.tableColumns(fields, alias, returningPath);
         const items = resultItems(
           this.dialect,
           operation.fields,
           output(columns),
           returningPath,
         );
+        if (this.dialect === "duckdb") {
+          // A DuckDB RETURNING clause cannot bind parameters. Its outer SELECT can.
+          clauses.push(`${alias} AS (${insert(table)} RETURNING *)`);
+          return `SELECT ${selectList(items)} FROM ${alias}`;
+        }
         return `${insert(`${table} AS ${alias}`)} RETURNING ${selectList(items)}`;
       },
       keys: projectKeys(

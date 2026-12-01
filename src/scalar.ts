@@ -77,7 +77,7 @@ export function make<T extends SqlType, S extends Schema.Top>(
     !Schema.isSchema(schema)
   )
     throw new TypeError(
-      "Expected a PostgreSQL scalar type and an Effect Schema",
+      "Expected a supported SQL scalar type and an Effect Schema",
     );
   return descriptor(sqlType, schema, false, representation, false);
 }
