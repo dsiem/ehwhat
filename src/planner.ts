@@ -1081,6 +1081,16 @@ class Compiler {
     path: Path,
   ): PlanningSteps {
     this.require(node._tag === "GroupCount" ? "groupCount" : "aggregate", path);
+    if (
+      node._tag === "GroupCount" &&
+      Object.hasOwn(node.keyFields, node.countName)
+    ) {
+      fail(
+        "InvalidExpression",
+        [...path, "group", node.countName],
+        `Count field "${node.countName}" is also a group key. Choose a distinct count field.`,
+      );
+    }
     const input = yield this.plan(node.input, providers, path);
     const group = this.projections(
       node.keyFields,

@@ -821,13 +821,7 @@ export function groupCount<Q extends Query>(
     { _tag: "GroupCount", countName },
     input,
     group,
-    ({ key, rows }) => {
-      if (Object.hasOwn(key, countName))
-        throw new TypeError(
-          "The count field must be distinct from each group key",
-        );
-      return { ...key, [countName]: rows.count() };
-    },
+    ({ key, rows }) => ({ ...key, [countName]: rows.count() }),
   );
 }
 

@@ -343,7 +343,7 @@ Keep DuckDB’s `error_on_division_by_zero` and Spark’s `spark.sql.ansi.enable
 
 ## Query and provider contracts
 
-- `Q.select`, `Q.where`, `Q.innerJoin`, `Q.groupCount`, `Q.orderBy` and `Q.take` construct inspectable syntax. Each callback runs once against symbolic columns. The join's projection names the result fields. Choose a single literal name for the count field. An empty grouping key produces a global count, including zero on empty input.
+- `Q.select`, `Q.where`, `Q.innerJoin`, `Q.groupCount`, `Q.orderBy` and `Q.take` construct inspectable syntax. Each callback runs once against symbolic columns. The join's projection names the result fields. Choose a single literal name for the count field. If a computed group key has the same name, planning fails with a `PlanningError` at that key. An empty grouping key produces a global count, including zero on empty input.
 - `Scalar.int4`, `Scalar.int8`, `Scalar.numeric`, `Scalar.text` and `Scalar.bool` describe SQL values. `Scalar.numeric` reads and writes exact decimal strings. `Scalar.nullable` admits SQL null. `Q.isNull` tests for null.
 - `Scalar.make(sqlType, schema)` adds an application codec. For `int8` the wire representation is decimal text, preserving the full signed 64-bit range. Parameter encoders and result decoders run in the caller's Effect context. Keep object-valued literals immutable when using custom codecs.
 - A custom scalar has its own storage representation. Reuse its declaration for provider fields, SQL equality and insert targets. Two codecs can explicitly declare the same representation with the third argument to `Scalar.make`. For example, a string refinement that preserves PostgreSQL text can pass `Scalar.text.representation`. Sharing a representation asserts that equal application values have compatible stored meanings. Use a provider projection to convert values that use a different encoding. To deliberately read the existing SQL value in a different representation, project `Q.reinterpret(row.field, destination)`. The SQL type must match and the destination must admit any source nulls. The expression leaves the stored value intact. Nullable descriptors retain their column's representation. They handle SQL null before invoking the wrapped codec, so a custom fallback cannot turn a missing outer-join value into an application value.
@@ -400,6 +400,32 @@ An insert takes one or more fields from the target declaration. Each input field
 If the connection fails during commit, confirm the database outcome before retrying a write.
 
 For an existing caller, pass the application service as the first argument to `Compute.layer`, move inserts without a returning projection to `compute.write`, and rename the `atomic` planning option to `singleDomain`.
+
+### Reuse a plan across requests
+
+Build the reporting Layer once at application startup. With `ReportingCompute`, `ReportingLive`, and `highScores` from the preceding examples, each request only needs to supply a score threshold.
+
+```ts
+import { Effect, ManagedRuntime } from "effect";
+
+const runtime = ManagedRuntime.make(ReportingLive);
+try {
+  const scoresAtLeast = await runtime.runPromise(
+    Effect.gen(function* () {
+      const compute = yield* ReportingCompute;
+      const plan = yield* compute.plan(highScores);
+      return (minimum: number) => compute.execute(plan, { minimum });
+    }),
+  );
+
+  await runtime.runPromise(scoresAtLeast(3)); // both scores
+  await runtime.runPromise(scoresAtLeast(7)); // only the score of 7
+} finally {
+  await runtime.dispose();
+}
+```
+
+In a server, dispose the runtime at shutdown after requests finish. Independent `Effect.provide(ReportingLive)` calls can build separate compute instances, even with the same target ID and SQL client. Passing a plan between those instances fails with `ExecutionError` and reason `WrongTarget`. When the application rebuilds the service, plan the query again on the new instance.
 
 ## Design and verification
 

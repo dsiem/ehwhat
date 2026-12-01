@@ -313,7 +313,7 @@ export function makePlans<
     if (!compiled)
       return Effect.fail(
         invalid(
-          "Plan belongs to a different compute instance",
+          "Plan belongs to a different compute instance. Execute it on the instance that planned it, or plan the query again here.",
           undefined,
           "WrongTarget",
         ),

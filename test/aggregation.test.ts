@@ -232,6 +232,37 @@ test("aggregate scope rejects raw, nested, sibling and captured expressions duri
   }
 });
 
+test("a computed group key that matches the count alias fails during planning", async () => {
+  const countBy = (field: string) =>
+    Q.groupCount(input, (row) => ({ [field]: row.team }), "count");
+  const invalid = Q.distinct(countBy("count"));
+
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { sql } = yield* makeDatabase;
+        const compute = Compute.make(sql, { database: "postgres", target });
+        const error = yield* Effect.flip(compute.plan(invalid));
+        assert.equal(error._tag, "PlanningError");
+        assert.equal(error.reason, "InvalidExpression");
+        assert.deepEqual(error.path, [
+          "Distinct",
+          "GroupCount",
+          "group",
+          "count",
+        ]);
+        assert.deepEqual(
+          new Set(yield* compute.run(countBy("team"))),
+          new Set([
+            { team: "A", count: 2n },
+            { team: "B", count: 1n },
+          ]),
+        );
+      }),
+    ),
+  );
+});
+
 test("general aggregates require their capability and validate operator domains at planning", () => {
   assert.throws(
     () =>
