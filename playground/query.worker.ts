@@ -143,6 +143,12 @@ function readLesson(request: PlaygroundRequest) {
   });
 }
 
+// PGlite can reject a WASM download before its initialization promise settles.
+self.addEventListener("unhandledrejection", (event) => {
+  event.preventDefault();
+  self.reportError(event.reason);
+});
+
 self.onmessage = async ({ data }: MessageEvent<PlaygroundRequest>) => {
   try {
     const { plan, rows } = await runtime.runPromise(readLesson(data));

@@ -1,5 +1,35 @@
 import { expect, test } from "@playwright/test";
 
+test("retry the current lesson after a database download fails", async ({
+  context,
+  page,
+}) => {
+  const asset = /\/pglite-[^/]+\.wasm$/;
+  await context.route(asset, (route) => route.abort());
+  await page.goto("/#aggregate");
+  const retry = page.getByRole("button", { name: "Retry query" });
+  await expect(retry).toBeVisible();
+  await expect(page.locator("#results")).toHaveAttribute("aria-busy", "false");
+  await context.unroute(asset);
+  await retry.click();
+  await expect(page.locator("tbody tr")).toHaveText(["east1n", "west3n"]);
+});
+
+test("Next moves keyboard focus to the new lesson on mobile", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 375, height: 667 });
+  await page.goto("/#source");
+  await page
+    .getByRole("link", { name: "Next · Find the tenant bug" })
+    .press("Enter");
+  const heading = page.getByRole("heading", { name: "Find the tenant bug" });
+  await expect(heading).toBeFocused();
+  await expect(heading).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("radio", { name: "All orders" })).toBeFocused();
+});
+
 test("inspect the read, source, and tenant lessons", async ({ page }) => {
   await page.goto("/");
   const resultRows = page.locator("tbody tr");

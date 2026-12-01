@@ -335,8 +335,12 @@ function run() {
       });
       worker.onmessage = ({ data }: MessageEvent<PlaygroundResponse>) =>
         showResponse(data);
-      worker.onerror = (error) =>
+      worker.onerror = (error) => {
+        error.preventDefault();
+        worker?.terminate();
+        worker = undefined;
         showFailure(error.message || "The database worker could not start.");
+      };
       worker.onmessageerror = () =>
         showFailure("The browser could not read the worker response.");
     }
@@ -385,5 +389,8 @@ function drawLesson() {
   run();
 }
 
-window.addEventListener("hashchange", drawLesson);
+window.addEventListener("hashchange", () => {
+  drawLesson();
+  title.focus();
+});
 drawLesson();
