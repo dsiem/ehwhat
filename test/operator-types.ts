@@ -245,6 +245,64 @@ Q.lt(text, Q.literal(refined, "hello"));
 Q.between(text, Q.literal(refined, "hello"), text);
 Q.inList(text, [Q.literal(refined, "hello"), text]);
 
+export function directComparisonValues(
+  codec: Schema.Codec<string, number, "Decoder", "Encoder">,
+  flag: boolean,
+) {
+  const source = Q.from(
+    Q.relation("DirectComparisons", {
+      code: Scalar.make("int4", codec),
+      id: Scalar.int4,
+      parentId: Scalar.nullable(Scalar.int4),
+    }),
+  );
+  const ids = flag ? [1] : [Q.param("id", Scalar.int4)];
+  const query = Q.select(source, ({ code, id, parentId }) => ({
+    codeMatches: Q.eq(code, "order-2"),
+    idMatches: Q.inList(id, ids),
+    parentUnknown: Q.eq(parentId, null),
+    noParents: Q.inList(parentId, []),
+  }));
+  const expressionOnly = Q.select(source, ({ code }) => ({
+    codeMatches: Q.eq(code, code),
+  }));
+  return { query, expressionOnly };
+}
+type DirectComparisons = ReturnType<typeof directComparisonValues>;
+export type DirectComparisonContracts = [
+  Assert<Equal<Q.Input<DirectComparisons["query"]>, { readonly id: number }>>,
+  Assert<Equal<Q.Services<DirectComparisons["query"]>, "Encoder">>,
+  Assert<Equal<Q.Services<DirectComparisons["expressionOnly"]>, never>>,
+  Assert<
+    Equal<
+      Q.Row<DirectComparisons["query"]>,
+      {
+        readonly codeMatches: boolean;
+        readonly idMatches: boolean;
+        readonly parentUnknown: boolean | null;
+        readonly noParents: boolean;
+      }
+    >
+  >,
+];
+
+export function invalidDirectComparisons(flag: boolean) {
+  const label = Q.param("label", flag ? Scalar.text : refined);
+  Q.eq(label, "hello");
+  // @ts-expect-error Each possible codec must accept the direct value.
+  Q.eq(label, "other");
+  // @ts-expect-error The int4 codec expects numbers.
+  Q.eq(one, 1n);
+  // @ts-expect-error A nonnullable int4 codec cannot encode null.
+  Q.ne(one, null);
+  // @ts-expect-error A direct list value cannot mask an incompatible expression.
+  Q.inList(one, [1, big]);
+  // @ts-expect-error Both range bounds must satisfy the anchor codec.
+  Q.between(one, 1, "2");
+  // @ts-expect-error A plain string is outside the number-valued text codec's domain.
+  Q.like(numberText, "1%");
+}
+
 export function promoteSummary(flag: boolean) {
   const product = Q.multiply(flag ? one : big, one);
   return Q.aggregate(

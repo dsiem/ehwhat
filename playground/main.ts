@@ -237,12 +237,8 @@ yield* compute.run(query, { minOrders: ${input.minOrders}n });`;
         neither: "Q.not(Q.or(inWest, startsWithM))",
       }[input.match];
       return `const matching = Q.where(userRecords, (user) => {
-  const inWest = Q.eq(
-    user.tenant, Q.literal(Scalar.text, "west"),
-  );
-  const startsWithM = Q.like(
-    user.name, Q.literal(Scalar.text, "M%"),
-  );
+  const inWest = Q.eq(user.tenant, "west");
+  const startsWithM = Q.like(user.name, "M%");
   return ${predicate};
 });
 const query = Q.orderBy(matching, (user) => [
@@ -266,9 +262,7 @@ const query = Q.orderBy(packed, (row) => [
 yield* compute.run(query, { boxSize: ${input.boxSize} });`;
     case "sets":
       return `const customersIn = (tenant: string) => {
-  const orders = Q.where(orderRecords, (order) =>
-    Q.eq(order.tenant, Q.literal(Scalar.text, tenant)),
-  );
+  const orders = Q.where(orderRecords, (order) => Q.eq(order.tenant, tenant));
   return Q.select(orders, (order) => ({
     userId: order.userId,
   }));

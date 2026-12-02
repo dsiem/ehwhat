@@ -77,7 +77,9 @@ const query = pipe(
 const recipe = compute.run(query, { tenant: "west", limit: 1 });
 ```
 
-The result is `[{ displayName: "Mei" }]`. The callbacks receive symbolic columns. For example, `Q.eq(row.tenant, tenant)` builds a SQL equality predicate. `Q.Input<typeof query>` gives you `{ tenant: string; limit: number }`, and `Q.Row<typeof query>` gives you the projected row type. `[["id"]]` declares a unique key on the inline rows.
+The result is `[{ displayName: "Mei" }]`. The callbacks receive symbolic columns. For example, `Q.eq(row.tenant, tenant)` compares the column with the named parameter. To fix the value when you build the query, use `Q.eq(row.tenant, "west")`. The column's codec encodes `"west"` as a bound SQL argument. To match several tenants, use `Q.inList(row.tenant, ["west", "east"])`.
+
+`Q.Input<typeof query>` gives you `{ tenant: string; limit: number }`, and `Q.Row<typeof query>` gives you the projected row type. `[["id"]]` declares a unique key on the inline rows.
 
 ## 3. Swap inline rows for a table
 

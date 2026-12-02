@@ -118,13 +118,13 @@ test("comparisons and inclusive ranges retain NULL semantics", async () => {
       { n: 3 },
     ]),
     ({ n }) => ({
-      ne: Q.ne(n, Q.literal(Scalar.int4, 2)),
-      lt: Q.lt(n, Q.literal(Scalar.int4, 2)),
-      lte: Q.lte(n, Q.literal(Scalar.int4, 2)),
-      gt: Q.gt(n, Q.literal(Scalar.int4, 2)),
-      gte: Q.gte(n, Q.literal(Scalar.int4, 2)),
-      between: Q.between(n, one, Q.literal(Scalar.int4, 2)),
-      nullBound: Q.between(n, Q.literal(Scalar.int4, 2), nullInt),
+      ne: Q.ne(n, 2),
+      lt: Q.lt(n, 2),
+      lte: Q.lte(n, 2),
+      gt: Q.gt(n, 2),
+      gte: Q.gte(n, 2),
+      between: Q.between(n, one, 2),
+      nullBound: Q.between(n, 2, null),
     }),
   );
   await Effect.runPromise(
@@ -183,8 +183,8 @@ test("IN handles empty lists, mixed NULL candidates, and retained input codecs",
     ]),
     ({ n }) => ({
       empty: Q.inList(n, []),
-      missing: Q.inList(n, [one]),
-      mixed: Q.inList(n, [one, nullInt]),
+      missing: Q.inList(n, [1]),
+      mixed: Q.inList(n, [1, nullInt]),
       allNull: Q.inList(n, [nullInt]),
       retained: Q.inList(Q.param("probe", Scalar.nullable(Scalar.int4)), []),
     }),
@@ -246,6 +246,40 @@ test("IN handles empty lists, mixed NULL candidates, and retained input codecs",
           yield* compute.run(encoded, { encoded: "4", operand: "2" }),
           [{ empty: false, sum: 3 }],
         );
+      }),
+    ),
+  );
+});
+
+test("direct comparison values bind through the expression's codec", async () => {
+  const orderCode = Scalar.make(
+    "int4",
+    Schema.Int.pipe(
+      Schema.decodeTo(
+        Schema.String,
+        SchemaTransformation.transform({
+          decode: (n) => `order-${n}`,
+          encode: (code) => Number(code.replace(/^order-/, "")),
+        }),
+      ),
+    ),
+  );
+  const orders = Q.values({ code: orderCode, name: Scalar.text }, [
+    { code: "order-1", name: "Ada" },
+    { code: "order-2", name: "O'Reilly" },
+  ]);
+  const query = Q.where(orders, ({ code, name }) =>
+    Q.and(Q.eq(code, "order-2"), Q.like(name, "O'Reilly%")),
+  );
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { compute } = yield* setup;
+        const plan = yield* compute.plan(query);
+        assert.ok(!plan.sql.includes("Reilly%"));
+        assert.deepEqual(yield* compute.execute(plan, {}), [
+          { code: "order-2", name: "O'Reilly" },
+        ]);
       }),
     ),
   );
