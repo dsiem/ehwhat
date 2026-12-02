@@ -77,6 +77,42 @@ const lessons = {
       { label: "2", input: { lesson: "aggregate", minOrders: 2n } },
       { label: "4", input: { lesson: "aggregate", minOrders: 4n } },
     ],
+    next: "filters",
+  },
+  filters: {
+    title: "Combine filters",
+    intro:
+      "Filter the directory by west tenant and names starting with M. Choose whether users must match both conditions, either condition, or neither.",
+    control: "Conditions to match",
+    options: [
+      { label: "Both", input: { lesson: "filters", match: "both" } },
+      { label: "Either", input: { lesson: "filters", match: "either" } },
+      { label: "Neither", input: { lesson: "filters", match: "neither" } },
+    ],
+    next: "arithmetic",
+  },
+  arithmetic: {
+    title: "Calculate columns",
+    intro:
+      "Pack each product into boxes of the same size. Integer division gives the number of full boxes. The remainder gives the number of loose units.",
+    control: "Units per box",
+    options: [
+      { label: "4", input: { lesson: "arithmetic", boxSize: 4 } },
+      { label: "6", input: { lesson: "arithmetic", boxSize: 6 } },
+      { label: "12", input: { lesson: "arithmetic", boxSize: 12 } },
+    ],
+    next: "sets",
+  },
+  sets: {
+    title: "Combine result sets",
+    intro:
+      "Mei ordered in both tenants, and Ravi ordered twice in west. Find customers who ordered in either tenant, in both, or only in west. Each set operator returns distinct rows.",
+    control: "Set operator",
+    options: [
+      { label: "Union", input: { lesson: "sets", operator: "union" } },
+      { label: "Intersect", input: { lesson: "sets", operator: "intersect" } },
+      { label: "Except", input: { lesson: "sets", operator: "except" } },
+    ],
     next: "read",
   },
 } satisfies {
@@ -194,6 +230,57 @@ const query = Q.orderBy(eligible, (row) => [
 ]);
 
 yield* compute.run(query, { minOrders: ${input.minOrders}n });`;
+    case "filters": {
+      const predicate = {
+        both: "Q.and(inWest, startsWithM)",
+        either: "Q.or(inWest, startsWithM)",
+        neither: "Q.not(Q.or(inWest, startsWithM))",
+      }[input.match];
+      return `const matching = Q.where(userRecords, (user) => {
+  const inWest = Q.eq(
+    user.tenant, Q.literal(Scalar.text, "west"),
+  );
+  const startsWithM = Q.like(
+    user.name, Q.literal(Scalar.text, "M%"),
+  );
+  return ${predicate};
+});
+const query = Q.orderBy(matching, (user) => [
+  Q.asc(user.id),
+]);
+
+yield* compute.run(query);`;
+    }
+    case "arithmetic":
+      return `const boxSize = Q.param("boxSize", Scalar.int4);
+const packed = Q.select(inventory, (row) => ({
+  product: row.product,
+  units: row.units,
+  fullBoxes: Q.divide(row.units, boxSize),
+  looseUnits: Q.mod(row.units, boxSize),
+}));
+const query = Q.orderBy(packed, (row) => [
+  Q.asc(row.product),
+]);
+
+yield* compute.run(query, { boxSize: ${input.boxSize} });`;
+    case "sets":
+      return `const customersIn = (tenant: string) => {
+  const orders = Q.where(orderRecords, (order) =>
+    Q.eq(order.tenant, Q.literal(Scalar.text, tenant)),
+  );
+  return Q.select(orders, (order) => ({
+    userId: order.userId,
+  }));
+};
+const west = customersIn("west");
+const east = customersIn("east");
+const customers = Q.${input.operator}(west, east);
+const query = Q.orderBy(customers, (row) => [
+  Q.asc(row.userId),
+]);
+
+yield* compute.run(query);`;
   }
 }
 
