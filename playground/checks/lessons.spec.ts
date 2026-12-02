@@ -124,3 +124,59 @@ test("count orders by tenant and filter the groups", async ({ page }) => {
   await minimumOrders.getByText("4", { exact: true }).click();
   await expect(page.getByText("The query returned zero rows.")).toBeVisible();
 });
+
+test("combine and negate directory filters", async ({ page }) => {
+  await page.goto("/#aggregate");
+  await page.getByRole("link", { name: "Next · Combine filters" }).click();
+
+  const rows = page.locator("tbody tr");
+  const sql = page.locator("#sql");
+  await expect(rows).toHaveText(["2Meiwest"]);
+  await page.getByText("Inspect plan").click();
+  await expect(sql).toContainText(" AND ");
+  await expect(sql).toContainText("OPERATOR(pg_catalog.~~)");
+
+  await page.getByText("Either", { exact: true }).click();
+  await expect(rows).toHaveText(["2Meiwest", "8Raviwest"]);
+  await expect(sql).toContainText(" OR ");
+
+  await page.getByText("Neither", { exact: true }).click();
+  await expect(rows).toHaveText(["3Anaeast"]);
+  await expect(sql).toContainText("NOT");
+});
+
+test("calculate full boxes and loose units", async ({ page }) => {
+  await page.goto("/#arithmetic");
+
+  const bolts = page.getByRole("row", { name: /^Bolts\b/ }).getByRole("cell");
+  await expect(bolts).toHaveText(["Bolts", "7", "1", "3"]);
+  await page.getByText("Inspect plan").click();
+  await expect(page.locator("#metadata")).toContainText("boxSize");
+  const sql = page.locator("#sql");
+  await expect(sql).toContainText("OPERATOR(pg_catalog./)");
+  await expect(sql).toContainText("OPERATOR(pg_catalog.%)");
+
+  const size = page.getByRole("group", { name: "Units per box" });
+  await size.getByText("6", { exact: true }).click();
+  await expect(bolts).toHaveText(["Bolts", "7", "1", "1"]);
+  await size.getByText("12", { exact: true }).click();
+  await expect(bolts).toHaveText(["Bolts", "7", "0", "7"]);
+});
+
+test("compare distinct customers across tenants", async ({ page }) => {
+  await page.goto("/#sets");
+
+  const rows = page.locator("tbody tr");
+  const sql = page.locator("#sql");
+  await expect(rows).toHaveText(["2", "8"]);
+  await page.getByText("Inspect plan").click();
+  await expect(sql).toContainText(" UNION ");
+
+  await page.getByText("Intersect", { exact: true }).click();
+  await expect(rows).toHaveText(["2"]);
+  await expect(sql).toContainText(" INTERSECT ");
+
+  await page.getByText("Except", { exact: true }).click();
+  await expect(rows).toHaveText(["8"]);
+  await expect(sql).toContainText(" EXCEPT ");
+});

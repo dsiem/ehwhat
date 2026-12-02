@@ -43,6 +43,29 @@ const eligibleCounts = Q.where(orderCounts, (row) =>
 );
 const countsByTenant = Q.orderBy(eligibleCounts, (row) => [Q.asc(row.tenant)]);
 
+const inventory = Q.values({ product: Scalar.text, units: Scalar.int4 }, [
+  { product: "Bolts", units: 7 },
+  { product: "Nuts", units: 12 },
+  { product: "Washers", units: 25 },
+]);
+const boxSize = Q.param("boxSize", Scalar.int4);
+const packed = Q.select(inventory, (row) => ({
+  product: row.product,
+  units: row.units,
+  fullBoxes: Q.divide(row.units, boxSize),
+  looseUnits: Q.mod(row.units, boxSize),
+}));
+const packingByProduct = Q.orderBy(packed, (row) => [Q.asc(row.product)]);
+
+const customersIn = (tenant: string) => {
+  const orders = Q.where(orderRecords, (order) =>
+    Q.eq(order.tenant, Q.literal(Scalar.text, tenant)),
+  );
+  return Q.select(orders, (order) => ({ userId: order.userId }));
+};
+const westCustomers = customersIn("west");
+const eastCustomers = customersIn("east");
+
 class BrowserCompute extends Context.Service<
   BrowserCompute,
   Compute.Compute<"playground">
@@ -138,6 +161,38 @@ function readLesson(request: PlaygroundRequest) {
           plan,
           rows: yield* compute.execute(plan, { minOrders: request.minOrders }),
         };
+      }
+      case "filters": {
+        const matching = Q.where(userRecords, (user) => {
+          const inWest = Q.eq(user.tenant, Q.literal(Scalar.text, "west"));
+          const startsWithM = Q.like(user.name, Q.literal(Scalar.text, "M%"));
+          switch (request.match) {
+            case "both":
+              return Q.and(inWest, startsWithM);
+            case "either":
+              return Q.or(inWest, startsWithM);
+            case "neither":
+              return Q.not(Q.or(inWest, startsWithM));
+          }
+        });
+        const plan = yield* compute.plan(
+          Q.orderBy(matching, (user) => [Q.asc(user.id)]),
+        );
+        return { plan, rows: yield* compute.execute(plan, {}) };
+      }
+      case "arithmetic": {
+        const plan = yield* compute.plan(packingByProduct);
+        return {
+          plan,
+          rows: yield* compute.execute(plan, { boxSize: request.boxSize }),
+        };
+      }
+      case "sets": {
+        const customers = Q[request.operator](westCustomers, eastCustomers);
+        const plan = yield* compute.plan(
+          Q.orderBy(customers, (row) => [Q.asc(row.userId)]),
+        );
+        return { plan, rows: yield* compute.execute(plan, {}) };
       }
     }
   });
