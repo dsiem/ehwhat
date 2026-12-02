@@ -132,3 +132,24 @@ export type GlobalCount = [
   Assert<Equal<Q.Services<typeof total>, never>>,
   Assert<Equal<Q.Row<typeof total>, { readonly n: bigint }>>,
 ];
+
+const teams = Q.from(Q.relation("Teams", { team: Scalar.text }));
+const countsByTeam = teams.pipe(
+  Q.groupCount((row) => ({ team: row.team }), "n"),
+  Q.where((row) => Q.gte(row.n, Q.param("minimum", Scalar.int8))),
+  Q.orderBy((row) => [Q.asc(row.team)]),
+);
+export type GroupPipeline = [
+  Assert<Equal<Q.Needs<typeof countsByTeam>, "Teams">>,
+  Assert<Equal<Q.Input<typeof countsByTeam>, { readonly minimum: bigint }>>,
+  Assert<Equal<Q.Services<typeof countsByTeam>, never>>,
+  Assert<
+    Equal<
+      Q.Row<typeof countsByTeam>,
+      { readonly team: string; readonly n: bigint }
+    >
+  >,
+];
+
+// @ts-expect-error The count alias cannot duplicate a grouping field.
+teams.pipe(Q.groupCount((row) => ({ team: row.team }), "team"));

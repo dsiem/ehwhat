@@ -366,16 +366,14 @@ Keep DuckDB’s `error_on_division_by_zero` and Spark’s `spark.sql.ansi.enable
 
 ## Query and provider contracts
 
-`Q.where`, `Q.select`, and `Q.provide` also work in an Effect pipeline. Each callback sees the fields from the preceding step.
+Use `query.pipe(...steps)` or Effect's `pipe(query, ...steps)` to compose a read. Pass `Q.where`, `Q.select`, `Q.groupCount`, `Q.orderBy`, and `Q.provide` as pipeline steps. Each callback sees the fields from the preceding step.
 
 ```ts
-import { pipe } from "effect";
 import { Provider, Q, Scalar } from "ehwhat";
 
 const Users = Q.relation("Users", { id: Scalar.int4, name: Scalar.text });
 const rows = Q.values(Users.fields, [{ id: 1, name: "Mei" }]);
-const namesById = pipe(
-  Q.from(Users),
+const namesById = Q.from(Users).pipe(
   Q.where((user) => Q.eq(user.id, Q.param("id", Scalar.int4))),
   Q.select((user) => ({ name: user.name })),
   Q.provide(Provider.bind(Users, rows)),

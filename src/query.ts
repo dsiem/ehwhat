@@ -1,5 +1,6 @@
 import type { Schema } from "effect";
 import { dual } from "effect/Function";
+import { type Pipeable, Prototype } from "effect/Pipeable";
 import type * as IR from "./ir.js";
 import * as Scalar from "./scalar.js";
 import {
@@ -49,7 +50,8 @@ export interface Query<
   I = never,
   N = unknown,
   R = unknown,
-> extends StatementContract<F, I, N, R> {
+>
+  extends StatementContract<F, I, N, R>, Pipeable {
   readonly kind: "read";
   readonly node: IR.RelNode;
 }
@@ -210,6 +212,7 @@ function query<F extends IR.Fields, I, N, R>(
       kind: "read" as const,
       fields: node.fields,
       node: Object.freeze(node),
+      pipe: Prototype.pipe,
       [queryType]: undefined,
     },
     statements,
@@ -856,7 +859,13 @@ export function aggregate<
   return aggregateQuery({ _tag: "Aggregate" }, input, group, pick);
 }
 
-export function groupCount<
+type Counted<Q extends Query, S extends Selection, Name extends string> = Query<
+  Selected<S> & Readonly<Record<Name, typeof Scalar.int8>>,
+  Input<Q> & ExprInput<EntryValue<S>>,
+  Needs<Q>,
+  Encoding<Q> | ExprServices<EntryValue<S>>
+>;
+function countQuery<
   Q extends Query,
   S extends Selection = {},
   const Name extends string = string,
@@ -866,13 +875,8 @@ export function groupCount<
     row: Columns<Q["fields"]>,
   ) => S & { readonly [K in NoInfer<Name>]?: never },
   countName: Name & SingleLiteral<Name>,
-): Query<
-  Selected<S> & Readonly<Record<Name, typeof Scalar.int8>>,
-  Input<Q> & ExprInput<EntryValue<S>>,
-  Needs<Q>,
-  Encoding<Q> | ExprServices<EntryValue<S>>
->;
-export function groupCount<Q extends Query>(
+): Counted<Q, S, Name>;
+function countQuery<Q extends Query>(
   input: Q,
   group: (row: Columns<Q["fields"]>) => Selection,
   countName: string,
@@ -884,6 +888,20 @@ export function groupCount<Q extends Query>(
     ({ key, rows }) => ({ ...key, [countName]: rows.count() }),
   );
 }
+export const groupCount = dual<
+  <
+    Q extends Query<F>,
+    S extends Selection,
+    const Name extends string,
+    F extends IR.Fields = Q["fields"],
+  >(
+    group: (row: Columns<F>) => S & { readonly [K in NoInfer<Name>]?: never },
+    countName: Name & SingleLiteral<Name>,
+  ) => Query<F> extends Q
+    ? <Self extends Q>(input: Self) => Counted<Self, S, Name>
+    : (input: Q) => Counted<Q, S, Name>,
+  typeof countQuery
+>(3, countQuery);
 
 export interface Ordering<E extends Expr = Expr> {
   readonly expression: E;
@@ -895,15 +913,16 @@ export function asc<E extends Expr>(expression: E): Ordering<E> {
 export function desc<E extends Expr>(expression: E): Ordering<E> {
   return Object.freeze({ expression, direction: "DESC" });
 }
-export function orderBy<Q extends Query, const O extends readonly Ordering[]>(
-  input: Q,
-  by: (row: Columns<Q["fields"]>) => O,
-): Query<
+type Ordered<Q extends Query, O extends readonly Ordering[]> = Query<
   Q["fields"],
   Input<Q> & ExprInput<O[number]["expression"]>,
   Needs<Q>,
   Encoding<Q> | ExprServices<O[number]["expression"]>
-> {
+>;
+function orderQuery<Q extends Query, const O extends readonly Ordering[]>(
+  input: Q,
+  by: (row: Columns<Q["fields"]>) => O,
+): Ordered<Q, O> {
   const binder = Symbol("order");
   const order = by(columns(input.fields, binder)).map(
     ({ expression, direction }) =>
@@ -920,6 +939,18 @@ export function orderBy<Q extends Query, const O extends readonly Ordering[]>(
     order: Object.freeze(order),
   });
 }
+export const orderBy = dual<
+  <
+    Q extends Query<F>,
+    const O extends readonly Ordering[],
+    F extends IR.Fields = Q["fields"],
+  >(
+    by: (row: Columns<F>) => O,
+  ) => Query<F> extends Q
+    ? <Self extends Q>(input: Self) => Ordered<Self, O>
+    : (input: Q) => Ordered<Q, O>,
+  typeof orderQuery
+>(2, orderQuery);
 type Limit = Canonical<"int4" | "int8", false>;
 export function take<Q extends Query, E extends Limit>(
   input: Q,

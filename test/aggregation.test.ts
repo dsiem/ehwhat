@@ -37,6 +37,31 @@ function plan(query: Q.Statement) {
   return result.success;
 }
 
+test("a grouped pipeline renders the same SQL as the direct calls", async () => {
+  const minimum = Q.param("minimum", Scalar.int8);
+  const pipeline = input.pipe(
+    Q.groupCount((row) => ({ team: row.team }), "n"),
+    Q.where((row) => Q.gte(row.n, minimum)),
+    Q.orderBy((row) => [Q.asc(row.team)]),
+  );
+  const counts = Q.groupCount(input, (row) => ({ team: row.team }), "n");
+  const eligible = Q.where(counts, (row) => Q.gte(row.n, minimum));
+  const direct = Q.orderBy(eligible, (row) => [Q.asc(row.team)]);
+  assert.equal(plan(pipeline).sql, plan(direct).sql);
+
+  await Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { sql } = yield* makeDatabase;
+        const compute = Compute.make(sql, { database: "postgres", target });
+        assert.deepEqual(yield* compute.run(pipeline, { minimum: 2n }), [
+          { team: "A", n: 2n },
+        ]);
+      }),
+    ),
+  );
+});
+
 test("group projection decodes exact and nullable aggregates and custom extrema", async () => {
   const report = Q.aggregate(
     input,

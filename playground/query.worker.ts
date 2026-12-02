@@ -15,7 +15,7 @@ const directoryRows = people.map(({ id, name }) => ({ id, name }));
 const inline = Q.values(Users.fields, directoryRows, [["id"]]);
 const ordered = Q.orderBy(inline, (user) => [Q.asc(user.id)]);
 const firstUsers = Q.take(ordered, Q.param("limit", Scalar.int4));
-const directory = Q.orderBy(Q.from(Users), (user) => [Q.asc(user.id)]);
+const directory = Q.from(Users).pipe(Q.orderBy((user) => [Q.asc(user.id)]));
 const usersTable = Q.source("commerce", ["public", "users"], Users.fields, [
   ["id"],
 ]);
@@ -33,15 +33,12 @@ const westUsers = Q.where(userRecords, (user) => Q.eq(user.tenant, tenantId));
 const westOrders = Q.where(orderRecords, (order) =>
   Q.eq(order.tenant, tenantId),
 );
-const orderCounts = Q.aggregate(
-  orderRecords,
-  (order) => ({ tenant: order.tenant }),
-  ({ key, rows }) => ({ tenant: key.tenant, orders: rows.count() }),
+const minOrders = Q.param("minOrders", Scalar.int8);
+const countsByTenant = orderRecords.pipe(
+  Q.groupCount((order) => ({ tenant: order.tenant }), "orders"),
+  Q.where((row) => Q.gte(row.orders, minOrders)),
+  Q.orderBy((row) => [Q.asc(row.tenant)]),
 );
-const eligibleCounts = Q.where(orderCounts, (row) =>
-  Q.gte(row.orders, Q.param("minOrders", Scalar.int8)),
-);
-const countsByTenant = Q.orderBy(eligibleCounts, (row) => [Q.asc(row.tenant)]);
 
 const inventory = Q.values({ product: Scalar.text, units: Scalar.int4 }, [
   { product: "Bolts", units: 7 },
@@ -55,7 +52,7 @@ const packed = Q.select(inventory, (row) => ({
   fullBoxes: Q.divide(row.units, boxSize),
   looseUnits: Q.mod(row.units, boxSize),
 }));
-const packingByProduct = Q.orderBy(packed, (row) => [Q.asc(row.product)]);
+const packingByProduct = packed.pipe(Q.orderBy((row) => [Q.asc(row.product)]));
 
 const customersIn = (tenant: string) => {
   const orders = Q.where(orderRecords, (order) => Q.eq(order.tenant, tenant));
@@ -135,7 +132,7 @@ function readLesson(request: PlaygroundRequest) {
         const source =
           request.source === "inline" ? inline : Q.table(usersTable);
         const plan = yield* compute.plan(
-          Q.provide(directory, Provider.bind(Users, source)),
+          directory.pipe(Q.provide(Provider.bind(Users, source))),
         );
         return { plan, rows: yield* compute.execute(plan, {}) };
       }
@@ -174,7 +171,7 @@ function readLesson(request: PlaygroundRequest) {
           }
         });
         const plan = yield* compute.plan(
-          Q.orderBy(matching, (user) => [Q.asc(user.id)]),
+          matching.pipe(Q.orderBy((user) => [Q.asc(user.id)])),
         );
         return { plan, rows: yield* compute.execute(plan, {}) };
       }
@@ -188,7 +185,7 @@ function readLesson(request: PlaygroundRequest) {
       case "sets": {
         const customers = Q[request.operator](westCustomers, eastCustomers);
         const plan = yield* compute.plan(
-          Q.orderBy(customers, (row) => [Q.asc(row.userId)]),
+          customers.pipe(Q.orderBy((row) => [Q.asc(row.userId)])),
         );
         return { plan, rows: yield* compute.execute(plan, {}) };
       }

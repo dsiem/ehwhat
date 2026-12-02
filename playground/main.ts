@@ -183,14 +183,12 @@ const rows = yield* compute.execute(plan, {
 });`
       }`;
     case "source":
-      return `const directory = Q.orderBy(
-  Q.from(Users), (user) => [Q.asc(user.id)],
+      return `const directory = Q.from(Users).pipe(
+  Q.orderBy((user) => [Q.asc(user.id)]),
 );
 
 const source = ${input.source === "inline" ? 'Q.values(\n  Users.fields, directoryRows, [["id"]],\n)' : "Q.table(usersTable)"};
-const query = Q.provide(
-  directory, Provider.bind(Users, source),
-);
+const query = directory.pipe(Q.provide(Provider.bind(Users, source)));
 
 yield* compute.run(query);`;
     case "tenant":
@@ -213,21 +211,12 @@ yield* compute.run(query, {
   tenantId: "west", limit: 2,
 });`;
     case "aggregate":
-      return `const orderCounts = Q.aggregate(
-  orderRecords,
-  (order) => ({ tenant: order.tenant }),
-  ({ key, rows }) => ({
-    tenant: key.tenant,
-    orders: rows.count(),
-  }),
+      return `const minOrders = Q.param("minOrders", Scalar.int8);
+const query = orderRecords.pipe(
+  Q.groupCount((order) => ({ tenant: order.tenant }), "orders"),
+  Q.where((row) => Q.gte(row.orders, minOrders)),
+  Q.orderBy((row) => [Q.asc(row.tenant)]),
 );
-const minOrders = Q.param("minOrders", Scalar.int8);
-const eligible = Q.where(orderCounts, (row) =>
-  Q.gte(row.orders, minOrders),
-);
-const query = Q.orderBy(eligible, (row) => [
-  Q.asc(row.tenant),
-]);
 
 yield* compute.run(query, { minOrders: ${input.minOrders}n });`;
     case "filters": {
@@ -241,9 +230,7 @@ yield* compute.run(query, { minOrders: ${input.minOrders}n });`;
   const startsWithM = Q.like(user.name, "M%");
   return ${predicate};
 });
-const query = Q.orderBy(matching, (user) => [
-  Q.asc(user.id),
-]);
+const query = matching.pipe(Q.orderBy((user) => [Q.asc(user.id)]));
 
 yield* compute.run(query);`;
     }
@@ -255,9 +242,7 @@ const packed = Q.select(inventory, (row) => ({
   fullBoxes: Q.divide(row.units, boxSize),
   looseUnits: Q.mod(row.units, boxSize),
 }));
-const query = Q.orderBy(packed, (row) => [
-  Q.asc(row.product),
-]);
+const query = packed.pipe(Q.orderBy((row) => [Q.asc(row.product)]));
 
 yield* compute.run(query, { boxSize: ${input.boxSize} });`;
     case "sets":
@@ -270,9 +255,7 @@ yield* compute.run(query, { boxSize: ${input.boxSize} });`;
 const west = customersIn("west");
 const east = customersIn("east");
 const customers = Q.${input.operator}(west, east);
-const query = Q.orderBy(customers, (row) => [
-  Q.asc(row.userId),
-]);
+const query = customers.pipe(Q.orderBy((row) => [Q.asc(row.userId)]));
 
 yield* compute.run(query);`;
   }
