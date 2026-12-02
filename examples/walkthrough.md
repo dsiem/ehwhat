@@ -52,7 +52,7 @@ pnpm exec node --import tsx test/walkthrough-local.ts
 
 ## 2. Filter, sort, and limit with typed inputs
 
-Add `pipe` to the import from `effect`. Find the first west user by ID and return their name under `displayName`.
+Use `.pipe()` to find the first west user by ID and return their name under `displayName`.
 
 ```ts
 const users = Q.values(
@@ -66,10 +66,9 @@ const users = Q.values(
 );
 const tenant = Q.param("tenant", Scalar.text);
 const limit = Q.param("limit", Scalar.int4);
-const query = pipe(
-  users,
+const query = users.pipe(
   Q.where((row) => Q.eq(row.tenant, tenant)),
-  (query) => Q.orderBy(query, (row) => [Q.asc(row.id)]),
+  Q.orderBy((row) => [Q.asc(row.id)]),
   Q.select((row) => ({ displayName: row.name })),
   (query) => Q.take(query, limit),
 );
@@ -85,21 +84,20 @@ The result is `[{ displayName: "Mei" }]`. The callbacks receive symbolic columns
 
 Use `Q.relation` to describe the fields and key a directory needs. Bind that same relation to fixtures and then to a physical table.
 
-Add `pipe` to the import from `effect` and `Provider` to the import from `ehwhat`.
+Add `Provider` to the import from `ehwhat`.
 
 ```ts
 const Users = Q.relation("Users", { id: Scalar.int4, name: Scalar.text }, [
   ["id"],
 ]);
-const directory = Q.orderBy(Q.from(Users), (row) => [Q.asc(row.id)]);
+const directory = Q.from(Users).pipe(Q.orderBy((row) => [Q.asc(row.id)]));
 const inline = Q.values(Users.fields, [{ id: 2, name: "Mei" }], [["id"]]);
-const fromFixture = pipe(directory, Q.provide(Provider.bind(Users, inline)));
+const fromFixture = directory.pipe(Q.provide(Provider.bind(Users, inline)));
 
 const table = Q.source("commerce", ["public", "tutorial_users"], Users.fields, [
   ["id"],
 ]);
-const fromTable = pipe(
-  directory,
+const fromTable = directory.pipe(
   Q.provide(Provider.bind(Users, Q.table(table))),
 );
 
@@ -124,7 +122,7 @@ Both reads return `[{ id: 2, name: "Mei" }]`. `Q.Needs<typeof directory>` is `"U
 
 Mei has one west order and one east order. Ravi has two west orders. Bind `Orders` to a tenant-filtered query so the count sees only the orders for the requested tenant.
 
-Add `pipe` to the import from `effect` and `Provider` to the import from `ehwhat`.
+Add `Provider` to the import from `ehwhat`.
 
 ```ts
 const Users = Q.relation("Users", { id: Scalar.int4, name: Scalar.text }, [
@@ -148,10 +146,8 @@ const orderRows = Q.values({ ...Orders.fields, tenant: Scalar.text }, [
   { userId: 8, tenant: "west" },
 ]);
 
-const counts = Q.groupCount(
-  Q.from(Orders),
-  (row) => ({ userId: row.userId }),
-  "orderCount",
+const counts = Q.from(Orders).pipe(
+  Q.groupCount((row) => ({ userId: row.userId }), "orderCount"),
 );
 const joined = Q.innerJoin(
   Q.from(Users),
@@ -168,19 +164,13 @@ const ranked = Q.take(
   Q.param("limit", Scalar.int4),
 );
 
-const westUsers = pipe(
-  userRows,
-  Q.where((row) => Q.eq(row.tenant, tenant)),
-);
-const westOrders = pipe(
-  orderRows,
-  Q.where((row) => Q.eq(row.tenant, tenant)),
-);
+const westUsers = userRows.pipe(Q.where((row) => Q.eq(row.tenant, tenant)));
+const westOrders = orderRows.pipe(Q.where((row) => Q.eq(row.tenant, tenant)));
 const sources = Provider.merge(
   Provider.bind(Users, westUsers),
   Provider.bind(Orders, westOrders),
 );
-const query = pipe(ranked, Q.provide(sources));
+const query = ranked.pipe(Q.provide(sources));
 const recipe = compute.run(query, { tenant: "west", limit: 2 });
 ```
 
