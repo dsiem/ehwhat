@@ -43,6 +43,8 @@ Build up from a parameterized read to providers, joins, reusable plans, and writ
 
 ## Try the interactive playground
 
+Run the lessons in your browser. [Open the playground on GitHub Pages](https://dsiem.github.io/ehwhat/)
+
 From the project root, start the playground and open the local URL printed by Vite.
 
 ```sh
@@ -52,6 +54,8 @@ pnpm playground
 Change a row limit, switch between inline rows and a table, toggle the order filter in the tenant leaderboard, or count orders by tenant. Open **Inspect plan** to see the SQL, parameters, and source bindings. In **Plan and execute**, inspect the plan before running the query, then choose different limits to execute the same plan. PostgreSQL runs in a browser worker.
 
 To build the static site, run `pnpm playground:build`. Serve the contents of `playground/dist/` over HTTP.
+
+The GitHub Actions workflow publishes the build to GitHub Pages on pushes to `main`. For initial setup, select **GitHub Actions** as the source in **Settings → Pages**.
 
 ## Rank users by order count
 
