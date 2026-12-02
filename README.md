@@ -293,9 +293,7 @@ const sales = Q.values(
 );
 const eligible = pipe(
   sales,
-  Q.where((s) =>
-    Q.between(s.units, Q.literal(Scalar.int4, 1), Q.literal(Scalar.int4, 10)),
-  ),
+  Q.where((s) => Q.between(s.units, 1, 10)),
 );
 const summary = Q.aggregate(
   eligible,
@@ -356,7 +354,11 @@ Set operands must expose the same field names, SQL types and storage representat
 | Range, membership, and pattern | `Q.between(value, low, high)` includes both endpoints. `Q.inList(value, choices)` tests membership. `Q.like(value, pattern)` accepts SQL text patterns with `%` and `_` wildcards. |
 | Arithmetic                     | `Q.add`, `Q.subtract`, `Q.multiply`, `Q.divide`, `Q.mod`                                                                                                                           |
 
-Pass column expressions, `Q.literal`, or `Q.param` as operands. SQL predicates can evaluate to unknown, which decodes as `null`. Filters keep only true rows. A dynamically assembled list of predicates can be spread into `Q.and(...filters)` or `Q.or(...filters)`. With no operands, `Q.and()` yields true and `Q.or()` yields false. With one operand, both preserve its SQL truth value, including null. An empty membership list yields false. Arithmetic accepts `int4`, `int8`, and `numeric` operands. Mixed operands use the wider SQL type. Integer division truncates toward zero.
+Comparisons, ranges, membership tests, and `LIKE` take an expression first. You can pass direct values in the remaining positions, as in `Q.eq(row.tenant, "west")`, `Q.between(row.units, 1, 10)`, and `Q.like(row.name, "M%")`. The first expression's codec checks and encodes each direct value as a bound SQL argument. Direct values can be strings, numbers, bigints, booleans, or null, as allowed by that codec. Use `Q.literal` for object-valued codecs or to supply an explicit codec. Use `Q.param` for named inputs supplied at execution.
+
+SQL predicates can evaluate to unknown, which decodes as `null`. Filters keep only true rows. Use `Q.isNull(row.field)` to test for SQL null. A dynamically assembled list of predicates can be spread into `Q.and(...filters)` or `Q.or(...filters)`. With no operands, `Q.and()` yields true and `Q.or()` yields false. With one operand, both preserve its SQL truth value, including null. An empty membership list yields false.
+
+Arithmetic takes expressions such as columns, `Q.literal`, or `Q.param` with `int4`, `int8`, or `numeric` codecs. Mixed operands use the wider SQL type. Integer division truncates toward zero.
 
 Keep DuckDB’s `error_on_division_by_zero` and Spark’s `spark.sql.ansi.enabled` set to `true` so integer division and remainder raise an error for a non-null dividend and a zero divisor, as PostgreSQL does.
 

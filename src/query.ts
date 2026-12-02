@@ -313,10 +313,6 @@ export function literal<C extends IR.Column>(
     throw new TypeError("Expected a scalar descriptor");
   return expr(column, { _tag: "Literal", column, value });
 }
-type Equality<
-  A extends IR.Column,
-  B extends IR.Column,
-> = Operators.BooleanResult<A | B>;
 type DomainMismatch<
   A extends IR.Column,
   B extends IR.Column,
@@ -337,19 +333,60 @@ type Comparable<A extends Expr, B extends Expr> = [
 ] extends [never]
   ? unknown
   : never;
-export function eq<A extends Expr, B extends Expr>(
+
+type LiteralOperand = string | number | bigint | boolean | null;
+type ComparisonOperand = Expr | LiteralOperand;
+type LiteralCheck<A extends Expr, B extends ComparisonOperand> = [
+  Exclude<B, Expr>,
+] extends [InputValue<A["column"]>]
+  ? unknown
+  : never;
+type ComparisonCheck<
+  A extends Expr,
+  B extends ComparisonOperand,
+> = LiteralCheck<A, B> & Comparable<A, Extract<B, Expr>>;
+type ComparisonColumn<
+  A extends Expr,
+  B extends ComparisonOperand,
+> = Operators.BooleanResult<A["column"] | Extract<B, Expr>["column"]>;
+type ComparisonResult<
+  A extends Expr,
+  B extends ComparisonOperand,
+  C extends IR.Column = ComparisonColumn<A, B>,
+> = Expr<
+  C,
+  ExprInput<A> & ExprInput<Extract<B, Expr>>,
+  | ExprServices<A>
+  | ExprServices<Extract<B, Expr>>
+  | ([Exclude<B, Expr>] extends [never]
+      ? never
+      : A["column"]["schema"]["EncodingServices"])
+>;
+
+function comparisonOperand(anchor: Expr, value: ComparisonOperand): Expr {
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "number" ||
+    typeof value === "bigint" ||
+    typeof value === "boolean"
+  ) {
+    return literal(checked(anchor, expressions).column, value);
+  }
+  return value;
+}
+
+export function eq<A extends Expr, B extends ComparisonOperand>(
   left: A,
-  right: B & Comparable<NoInfer<A>, NoInfer<B>>,
-): Expr<
-  Equality<A["column"], B["column"]>,
-  ExprInput<A> & ExprInput<B>,
-  ExprServices<A> | ExprServices<B>
-> {
-  const output = Operators.operatorOutput("eq", [left.column, right.column]);
-  return expr(output as Equality<A["column"], B["column"]>, {
+  right: B & NoInfer<ComparisonCheck<A, B>>,
+): ComparisonResult<A, B> {
+  const lhs = checked(left, expressions);
+  const rhs = checked(comparisonOperand(lhs, right), expressions);
+  const output = Operators.operatorOutput("eq", [lhs.column, rhs.column]);
+  return expr(output as ComparisonColumn<A, B>, {
     _tag: "Eq",
-    left: checked(left, expressions).node,
-    right: checked(right, expressions).node,
+    left: lhs.node,
+    right: rhs.node,
   });
 }
 type Canonical<T extends IR.SqlType, N extends boolean = boolean> = Expr<
@@ -381,15 +418,11 @@ function scalarCall<C extends IR.Column, I, R>(
 }
 
 function comparison(operator: "ne" | "lt" | "lte" | "gt" | "gte") {
-  return function <A extends Expr, B extends Expr>(
+  return function <A extends Expr, B extends ComparisonOperand>(
     left: A,
-    right: B & Comparable<NoInfer<A>, NoInfer<B>>,
-  ): Expr<
-    Equality<A["column"], B["column"]>,
-    ExprInput<A> & ExprInput<B>,
-    ExprServices<A> | ExprServices<B>
-  > {
-    return scalarCall(operator, [left, right]);
+    right: B & NoInfer<ComparisonCheck<A, B>>,
+  ): ComparisonResult<A, B> {
+    return scalarCall(operator, [left, comparisonOperand(left, right)]);
   };
 }
 export const ne = comparison("ne");
@@ -417,41 +450,45 @@ export function not<E extends Predicate>(
   return scalarCall("not", [value]);
 }
 
-export function between<A extends Expr, B extends Expr, C extends Expr>(
+export function between<
+  A extends Expr,
+  B extends ComparisonOperand,
+  C extends ComparisonOperand,
+>(
   value: A,
-  lower: B & Comparable<NoInfer<A>, NoInfer<B>>,
-  upper: C & Comparable<NoInfer<A>, NoInfer<C>>,
-): Expr<
-  Operators.BooleanResult<A["column"] | B["column"] | C["column"]>,
-  ExprInput<A> & ExprInput<B> & ExprInput<C>,
-  ExprServices<A> | ExprServices<B> | ExprServices<C>
-> {
-  return scalarCall("between", [value, lower, upper]);
+  lower: B & NoInfer<ComparisonCheck<A, B>>,
+  upper: C & NoInfer<ComparisonCheck<A, C>>,
+): ComparisonResult<A, B | C> {
+  return scalarCall("between", [
+    value,
+    comparisonOperand(value, lower),
+    comparisonOperand(value, upper),
+  ]);
 }
-export function inList<A extends Expr, const L extends readonly Expr[]>(
+export function inList<
+  A extends Expr,
+  const L extends readonly ComparisonOperand[],
+>(
   value: A,
   options: L &
     NoInfer<{
-      readonly [K in keyof L]: Comparable<A, L[K]>;
+      readonly [K in keyof L]: ComparisonCheck<A, L[K]>;
     }>,
-): Expr<
-  L["length"] extends 0
-    ? typeof Scalar.bool
-    : Operators.BooleanResult<A["column"] | L[number]["column"]>,
-  ExprInput<A> & ExprInput<L[number]>,
-  ExprServices<A> | ExprServices<L[number]>
+): ComparisonResult<
+  A,
+  L[number],
+  L["length"] extends 0 ? typeof Scalar.bool : ComparisonColumn<A, L[number]>
 > {
-  return scalarCall("inList", [value, ...options]);
+  return scalarCall("inList", [
+    value,
+    ...options.map((option) => comparisonOperand(value, option)),
+  ]);
 }
-export function like<A extends Canonical<"text">, B extends Canonical<"text">>(
-  value: A,
-  pattern: B,
-): Expr<
-  Equality<A["column"], B["column"]>,
-  ExprInput<A> & ExprInput<B>,
-  ExprServices<A> | ExprServices<B>
-> {
-  return scalarCall("like", [value, pattern]);
+export function like<
+  A extends Canonical<"text">,
+  B extends Canonical<"text"> | LiteralOperand,
+>(value: A, pattern: B & NoInfer<LiteralCheck<A, B>>): ComparisonResult<A, B> {
+  return scalarCall("like", [value, comparisonOperand(value, pattern)]);
 }
 
 function arithmetic(

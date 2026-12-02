@@ -11,9 +11,7 @@ const minimum = Q.param("minimum", Scalar.int4);
 
 function countExcept(excluded: readonly number[]) {
   const visible = Q.where(Q.from(numbers), (row) => {
-    const matches = excluded.map((n) =>
-      Q.eq(row[0], Q.literal(Scalar.int4, n)),
-    );
+    const matches = excluded.map((n) => Q.eq(row[0], n));
     return Q.and(Q.gte(row[0], minimum), Q.not(Q.or(...matches)));
   });
   return Q.provide(

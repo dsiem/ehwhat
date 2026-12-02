@@ -58,9 +58,7 @@ const packed = Q.select(inventory, (row) => ({
 const packingByProduct = Q.orderBy(packed, (row) => [Q.asc(row.product)]);
 
 const customersIn = (tenant: string) => {
-  const orders = Q.where(orderRecords, (order) =>
-    Q.eq(order.tenant, Q.literal(Scalar.text, tenant)),
-  );
+  const orders = Q.where(orderRecords, (order) => Q.eq(order.tenant, tenant));
   return Q.select(orders, (order) => ({ userId: order.userId }));
 };
 const westCustomers = customersIn("west");
@@ -164,8 +162,8 @@ function readLesson(request: PlaygroundRequest) {
       }
       case "filters": {
         const matching = Q.where(userRecords, (user) => {
-          const inWest = Q.eq(user.tenant, Q.literal(Scalar.text, "west"));
-          const startsWithM = Q.like(user.name, Q.literal(Scalar.text, "M%"));
+          const inWest = Q.eq(user.tenant, "west");
+          const startsWithM = Q.like(user.name, "M%");
           switch (request.match) {
             case "both":
               return Q.and(inWest, startsWithM);
